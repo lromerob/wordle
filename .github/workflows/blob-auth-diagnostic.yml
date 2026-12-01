@@ -1,0 +1,108 @@
+name: Wordle supervised Blob authorization diagnostic
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: Reviewed full SHA on the authorized work branch
+        required: true
+        type: string
+      ci_run:
+        description: Successful CI for that exact SHA
+        required: true
+        type: string
+      confirmation_issue:
+        description: Dedicated open coordination issue; cleanup must be authorized before confirmation
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: wordle-storage-firewall-supervised
+  cancel-in-progress: false
+
+jobs:
+  diagnostic:
+    if: ${{ github.repository == 'lromerob/wordle' && github.ref == 'refs/heads/codex/pg01-07-consolidation' && github.actor == 'lromerob' }}
+    runs-on: ubuntu-24.04
+    environment: wordle-azure-demo
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APPROVED_SHA: ${{ inputs.approved_sha }}
+      CI_RUN: ${{ inputs.ci_run }}
+      CONFIRMATION_ISSUE: ${{ inputs.confirmation_issue }}
+      PLAN_CLIENT_ID: ${{ vars.WORDLE_PLAN_CLIENT_ID }}
+      APPLY_CLIENT_ID: ${{ vars.WORDLE_APPLY_CLIENT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.WORDLE_PLAN_SUBSCRIPTION_ID }}
+      ARM_TENANT_ID: ${{ vars.WORDLE_PLAN_TENANT_ID }}
+      AZURE_LOGIN_PRE_CLEANUP: 'true'
+      AZURE_LOGIN_POST_CLEANUP: 'false'
+      AZURE_CORE_COLLECT_TELEMETRY: 'no'
+      PYTHONDONTWRITEBYTECODE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check reviewed source and existing environment
+        run: python3 -B scripts/blob_auth_diagnostic.py check
+      - name: Isolate PLAN session
+        run: echo "AZURE_CONFIG_DIR=$RUNNER_TEMP/wordle-blob-plan-$GITHUB_RUN_ID" >> "$GITHUB_ENV"
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.WORDLE_PLAN_CLIENT_ID }}
+          tenant-id: ${{ vars.WORDLE_PLAN_TENANT_ID }}
+          subscription-id: ${{ vars.WORDLE_PLAN_SUBSCRIPTION_ID }}
+      - name: PREPARE synthetic inventory and manual firewall request
+        id: prepare
+        run: python3 -B scripts/blob_auth_diagnostic.py prepare
+      - name: WAIT for verified manual opening and cleanup readiness
+        run: python3 -B scripts/blob_auth_diagnostic.py wait-open
+      - name: PLAN positive control and denied coordination creation
+        run: python3 -B scripts/blob_auth_diagnostic.py plan-create
+      - name: Isolate APPLY session
+        run: echo "AZURE_CONFIG_DIR=$RUNNER_TEMP/wordle-blob-apply-$GITHUB_RUN_ID" >> "$GITHUB_ENV"
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.WORDLE_APPLY_CLIENT_ID }}
+          tenant-id: ${{ vars.WORDLE_PLAN_TENANT_ID }}
+          subscription-id: ${{ vars.WORDLE_PLAN_SUBSCRIPTION_ID }}
+      - name: APPLY authorization and ETag CAS matrix
+        id: apply
+        run: python3 -B scripts/blob_auth_diagnostic.py apply
+      - name: Return to isolated PLAN session for remaining controls and ARM verification
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        run: echo "AZURE_CONFIG_DIR=$RUNNER_TEMP/wordle-blob-plan-$GITHUB_RUN_ID" >> "$GITHUB_ENV"
+      - name: Restore PLAN authentication without reusing APPLY token
+        id: restore
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.WORDLE_PLAN_CLIENT_ID }}
+          tenant-id: ${{ vars.WORDLE_PLAN_TENANT_ID }}
+          subscription-id: ${{ vars.WORDLE_PLAN_SUBSCRIPTION_ID }}
+      - name: PLAN denied modification and deletion of existing coordination object
+        if: ${{ success() && steps.apply.outcome == 'success' }}
+        run: python3 -B scripts/blob_auth_diagnostic.py plan-deny
+      - name: Always publish exact synthetic recovery inventory
+        if: ${{ always() }}
+        run: python3 -B scripts/blob_auth_diagnostic.py inventory
+      - name: FINISH request manual closure and verify baseline using PLAN Reader
+        if: ${{ always() && steps.prepare.outcome == 'success' && steps.restore.outcome == 'success' }}
+        run: python3 -B scripts/blob_auth_diagnostic.py finish
+      - name: Clear both isolated Azure session caches
+        if: ${{ always() }}
+        run: |
+          for identity in plan apply; do
+            AZURE_CONFIG_DIR="$RUNNER_TEMP/wordle-blob-$identity-$GITHUB_RUN_ID" az account clear
+          done
