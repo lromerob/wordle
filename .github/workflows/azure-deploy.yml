@@ -1,0 +1,121 @@
+name: Wordle hosted DEPLOY and ACCEPTANCE
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: Exact reviewed work-branch SHA
+        type: string
+        required: true
+      ci_run:
+        description: Successful CI for that exact SHA
+        type: string
+        required: true
+      backend_digest:
+        description: Verified backend sha256 digest from that CI
+        type: string
+        required: true
+      frontend_digest:
+        description: Verified frontend sha256 digest from that CI
+        type: string
+        required: true
+      confirmation_issue:
+        description: Dedicated API coordination issue
+        type: string
+        required: true
+      acknowledge_deploy_acceptance:
+        description: Authorize PVC costs, synthetic writes, promotion and controlled rollback
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: wordle-storage-firewall-supervised
+  cancel-in-progress: false
+jobs:
+  hosted-deploy:
+    if: ${{ vars.WORDLE_DEPLOY_ENABLED == 'true' && inputs.acknowledge_deploy_acceptance && github.repository == 'lromerob/wordle' && github.ref == 'refs/heads/codex/pg01-07-consolidation' && github.actor == 'lromerob' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: wordle-azure-demo
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      deployments: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APPROVED_SHA: ${{ inputs.approved_sha }}
+      CI_RUN: ${{ inputs.ci_run }}
+      BACKEND_DIGEST: ${{ inputs.backend_digest }}
+      FRONTEND_DIGEST: ${{ inputs.frontend_digest }}
+      CONFIRMATION_ISSUE: ${{ inputs.confirmation_issue }}
+      DEPLOY_ACKNOWLEDGED: ${{ inputs.acknowledge_deploy_acceptance }}
+      WORDLE_DEPLOY_ENABLED: ${{ vars.WORDLE_DEPLOY_ENABLED }}
+      DEPLOY_CLIENT_ID: ${{ vars.WORDLE_DEPLOY_CLIENT_ID }}
+      DEPLOY_PRINCIPAL_ID: ${{ vars.WORDLE_DEPLOY_PRINCIPAL_ID }}
+      ARM_CLIENT_ID: ${{ vars.WORDLE_DEPLOY_CLIENT_ID }}
+      WORDLE_APPROVED_CLIENT_ID: ${{ vars.WORDLE_DEPLOY_CLIENT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.WORDLE_PLAN_SUBSCRIPTION_ID }}
+      ARM_TENANT_ID: ${{ vars.WORDLE_PLAN_TENANT_ID }}
+      PLAN_CLIENT_ID: ${{ vars.WORDLE_PLAN_CLIENT_ID }}
+      APPLY_CLIENT_ID: ${{ vars.WORDLE_APPLY_CLIENT_ID }}
+      DIAGNOSTIC_CLIENT_ID: ${{ vars.WORDLE_STORAGE_TEST_CLIENT_ID }}
+      PLAN_VARIABLES_JSON: ${{ secrets.WORDLE_PLAN_VARIABLES_JSON }}
+      WORDLE_DEMO_ADMIN_PASSWORD: ${{ secrets.WORDLE_DEMO_ADMIN_PASSWORD }}
+      WORDLE_DEMO_APP_PASSWORD: ${{ secrets.WORDLE_DEMO_APP_PASSWORD }}
+      WORDLE_GRAFANA_DEMO_PASSWORD: ${{ secrets.WORDLE_GRAFANA_DEMO_PASSWORD }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      ARM_USE_CLI: 'false'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONOPTIMIZE: '0'
+      AZURE_CORE_COLLECT_TELEMETRY: 'no'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Existing Python tooling dependency
+        run: python3 -m pip install PyYAML==6.0.2
+      - name: Check source CI identity inputs and protected environment
+        run: python3 -B scripts/cd_deploy_workflow.py check
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.35.3
+      - uses: azure/use-kubelogin@v1
+        with:
+          kubelogin-version: v0.2.22
+      - name: Verify installed tools
+        run: |
+          az version --query '"azure-cli"' -o tsv
+          kubectl version --client -o json
+          kubectl kustomize --help >/dev/null
+          kubelogin --version | grep -F v0.2.22
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.WORDLE_DEPLOY_CLIENT_ID }}
+          tenant-id: ${{ vars.WORDLE_PLAN_TENANT_ID }}
+          subscription-id: ${{ vars.WORDLE_PLAN_SUBSCRIPTION_ID }}
+      - name: PREPARE API exception only
+        run: python3 -B scripts/cd_deploy_workflow.py prepare
+      - name: WAIT for manual API opening and independent verification
+        run: python3 -B scripts/cd_deploy_workflow.py wait-open
+      - name: DEPLOY and existing ACCEPTANCE
+        run: python3 -B scripts/cd_deploy_workflow.py deploy
+      - name: FINISH exact API baseline and remove ephemeral credentials
+        if: ${{ always() }}
+        run: python3 -B scripts/cd_deploy_workflow.py finish
+      - name: Preserve only sanitized acceptance evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: wordle-hosted-deploy-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/wordle-deploy-${{ github.run_id }}-1/evidence/images.json
+            ${{ runner.temp }}/wordle-deploy-${{ github.run_id }}-1/evidence/result.json
+            ${{ runner.temp }}/wordle-deploy-${{ github.run_id }}-1/evidence/release.json
+            ${{ runner.temp }}/wordle-deploy-${{ github.run_id }}-1/evidence/events.json
+          if-no-files-found: warn
+          retention-days: 7

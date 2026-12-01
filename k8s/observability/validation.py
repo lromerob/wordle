@@ -17,10 +17,15 @@ IMAGES = ["otel/opentelemetry-collector-contrib:0.165.0", "prom/prometheus:v3.16
 OBS = "wordle-observability"
 
 
-def prepare(command, prefix):
+def prepare(command, prefix, *, namespace_exists=False):
     namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": OBS,
         "labels": {"wordle.environment": "private-observability-demo", "pod-security.kubernetes.io/enforce": "privileged"}}}
-    command([*prefix, "create", "-f", "-"], data=json.dumps(namespace).encode())
+    if namespace_exists:
+        existing=json.loads(command([*prefix,"get","namespace",OBS,"-o","json"]).stdout)
+        if any(existing["metadata"].get("labels",{}).get(k)!=v for k,v in namespace["metadata"]["labels"].items()):
+            raise ValueError("Wrong preconfigured observability namespace")
+    else:
+        command([*prefix, "create", "-f", "-"], data=json.dumps(namespace).encode())
     password = os.environ.get("WORDLE_GRAFANA_DEMO_PASSWORD") or secrets.token_urlsafe(36)
     if len(password) < 32:
         raise ValueError("Use a synthetic external Grafana password of at least 32 characters")

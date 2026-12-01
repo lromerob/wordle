@@ -46,8 +46,9 @@ def command(args, *, data=None, timeout=300):
 
 
 class Session:
-    def __init__(self, cluster, evidence):
+    def __init__(self, cluster, evidence, image_lock=None):
         self.cluster = cluster
+        self.image_lock = image_lock or ROOT/"k8s/aks-full/images.lock.json"
         self.evidence = external(evidence)
         if self.evidence.exists() and any(self.evidence.iterdir()):
             raise ValueError("Evidence directory must be empty")
@@ -109,7 +110,7 @@ class Session:
                 raise RuntimeError("Unexpected public Service exposure")
 
     def verify_images(self):
-        lock=json.loads((ROOT/"k8s/aks-full/images.lock.json").read_text())
+        lock=json.loads(self.image_lock.read_text())
         allowed=set(lock["images"].values());registry={};records=[]
         for namespace in ("wordle-demo","wordle-observability"):
             pods=json.loads(self.cluster.call("-n",namespace,"get","pods","-o","json"))["items"]
