@@ -100,7 +100,7 @@ class PlanTests(unittest.TestCase):
         os.environ["GITHUB_RUN_ATTEMPT"]="2"
         with self.assertRaises(ContractError): flow.config()
     def test_unsupported_operation(self):
-        os.environ["PLAN_OPERATION"]="destroy"
+        os.environ["PLAN_OPERATION"]="unsupported"
         with self.assertRaises(ContractError): flow.config()
     def test_injected_lock_false_rejected(self):
         os.environ["TF_CLI_ARGS_plan"]="-lock=false"
@@ -224,6 +224,22 @@ class PlanTests(unittest.TestCase):
         with patch.object(flow,"workdir",return_value=self.work),patch.object(flow,"journal_for_run",return_value=j),             patch.object(flow,"account",return_value={}),patch.object(flow,"boundary",return_value=flow.opened(self.baseline,"1.1.1.1")),             patch.object(flow,"outward_ip",return_value="1.1.1.1"),patch.object(flow.ops,"run",side_effect=command),             patch.object(flow.ops,"az",side_effect=az),patch.object(flow,"PlanBlobStore",return_value=store),patch.object(flow,"summary"):
             flow.execute_plan()
         return commands,store
+
+    def test_destroy_plan_uses_saved_binary_and_distinct_manifest(self):
+        os.environ["PLAN_OPERATION"] = "destroy"
+        commands, store = self.planned_execution()
+        plan = next(c for c in commands if c[1] == "plan")
+        self.assertIn("-destroy", plan)
+        self.assertIn("-out=approved.tfplan", plan)
+        self.assertEqual(decode(store.objects["manifest.json"])["operation"], "destroy")
+
+    def test_destroy_plan_rejects_persistent_resources_and_creates(self):
+        for address, actions in (("azurerm_resource_group.wordle", ["delete"]),
+                                 ("azurerm_user_assigned_identity.aks", ["delete"]),
+                                 ("azurerm_virtual_network.wordle", ["create"]),
+                                 ("azurerm_virtual_network.wordle", ["delete", "create"])):
+            with self.subTest(address=address,actions=actions),self.assertRaises(ValueError):
+                flow.ops.check_plan({"resource_changes":[{"address":address,"change":{"actions":actions,"before":{}}}]},"destroy",self.values)
 
     def test_mocked_plan_sequence_existing_backend_and_no_apply(self):
         commands,store=self.planned_execution()

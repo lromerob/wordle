@@ -155,7 +155,7 @@ def config():
     for key in ("CI_RUN", "CONFIRMATION_ISSUE", "GITHUB_RUN_ID", "APPLY_WORKFLOW_ID", "APPLY_ENVIRONMENT_ID"):
         matching(r"[1-9][0-9]*", e.get(key))
     require(e.get("APPLY_COSTS_APPROVED") == "true", "Explicit cost acknowledgement required")
-    require(e.get("PLAN_OPERATION") in {"create", "update"}, "Unsupported APPLY intent")
+    require(e.get("PLAN_OPERATION") in {"create", "update", "destroy"}, "Unsupported APPLY intent")
     require(not any(k.startswith("TF_CLI_ARGS") and v for k,v in e.items()), "Injected Terraform flags forbidden")
     values = decode(e.get("PLAN_VARIABLES_JSON", "")); ops.validate_inputs(values, flow.BACKEND); ops.validate_oidc(values,e)
     require(values["subscription_id"] == e.get("ARM_SUBSCRIPTION_ID") and values["tenant_id"] == e.get("ARM_TENANT_ID"), "Target mismatch")
@@ -188,6 +188,24 @@ def runtime(store, work, values):
     return expected
 
 
+def verify_destroyed(targets, work, resources):
+    """Fail closed on residuals or query errors; never equate access denial with absence."""
+    require(not resources, "Ephemeral resources remain after saved destruction plan")
+    raw_bytes = ops.run(["terraform", "state", "pull"], cwd=work)
+    flow.state_fingerprint(raw_bytes)
+    raw = decode(raw_bytes)
+    require(not any(r.get("mode", "managed") == "managed" for r in raw["resources"]),
+            "Managed Terraform resources remain after destruction")
+    require(ops.az("group", "exists", "--name", targets["node_resource_group"],
+                   "--subscription", targets["subscription_id"]) is False,
+            "Node resource group still exists; reconciliation required")
+    values = decode((work / "variables.tfvars.json").read_bytes())
+    require(values["subscription_id"] == targets["subscription_id"]
+            and values["tenant_id"] == targets["tenant_id"]
+            and values["resource_group_name"] == targets["resource_group"], "Inventory target mismatch")
+    ops.base_resources(values)  # Also verify the persistent academic RG and AKS UAMI.
+
+
 def consume(contract, store, expected, reference, work, execute=None, clock=now):
     plan_id=store.plan_id; run=os.environ["GITHUB_RUN_ID"]
     contract.approve(plan_id,expected,reference,run,"1",clock())
@@ -209,11 +227,14 @@ def consume(contract, store, expected, reference, work, execute=None, clock=now)
             result=subprocess.run(command,cwd=work,capture_output=True,timeout=min(2700,remaining))
             require(result.returncode==0,"Saved plan APPLY failed; output withheld")
         targets = expected["targets"]
-        store.record_inventory(consumer, ops.inventory({
+        resources = ops.inventory({
             "subscription_id": targets["subscription_id"],
             "resource_group_name": targets["resource_group"],
             "node_resource_group_name": targets["node_resource_group"],
-        }))
+        })
+        if expected["operation"] == "destroy":
+            verify_destroyed(targets, work, resources)
+        store.record_inventory(consumer, resources)
         final=contract.finish(plan_id,consumer,True,clock());require(final.state=="CONSUMED","Consumption not completed")
         store.close_backend(consumer)
         summary("APPLY completed; plan CONSUMED; scoped inventory persisted privately")

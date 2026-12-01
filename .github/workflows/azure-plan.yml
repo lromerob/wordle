@@ -19,7 +19,7 @@ on:
         description: Intent for this saved plan; never applies changes
         required: true
         type: choice
-        options: [create, update, diagnose-state]
+        options: [create, update, destroy, diagnose-state]
 
 permissions:
   contents: read

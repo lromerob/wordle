@@ -61,6 +61,74 @@ class ApplyTests(unittest.TestCase):
         self.consume(execute);self.assertEqual(calls,[["terraform","apply","-input=false","-lock-timeout=60s","approved.tfplan"]]);self.assertEqual(self.store.get(self.store.plan_id).state,"CONSUMED")
         with self.assertRaises(ContractError):self.consume()
 
+    def destroy_bundle(self):
+        expected = context(); expected["operation"] = "destroy"
+        # Rebuild the original fixture with a genuinely destruction-bound manifest/approval.
+        with patch(__name__ + ".context", return_value=expected):
+            self.setUp()
+
+    def destroyed_boundary(self):
+        targets=self.expected["targets"]
+        values={"subscription_id":targets["subscription_id"],"tenant_id":targets["tenant_id"],
+                "resource_group_name":targets["resource_group"],"location":"swedencentral"}
+        (self.work/"variables.tfvars.json").write_bytes(canonical(values))
+        sub="/subscriptions/"+targets["subscription_id"]+"/resourceGroups/"
+        def az(*args):
+            if args[:2]==("group","exists"): return False
+            if args[:2]==("resource","list"): return []
+            if args[:2]==("group","show"): return {"id":sub+targets["resource_group"],"location":"swedencentral"}
+            if args[:2]==("identity","show"): return {"id":sub+"rg-wordle-state/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-wordle-aks",
+                "location":"swedencentral","tenantId":targets["tenant_id"],"principalId":"11111111-1111-4111-8111-111111111111"}
+            raise AssertionError("Unexpected Azure operation")
+        return az
+
+    def test_destroy_saved_plan_consumed_after_verified_empty_inventory(self):
+        self.destroy_bundle(); calls=[]; az=self.destroyed_boundary()
+        state=canonical({"version":4,"lineage":"11111111-1111-4111-8111-111111111111","serial":2,"resources":[]})
+        with patch.object(app.ops,"fingerprint",return_value=self.expected["terraform"]["configuration_sha256"]),patch.object(app.ops,"run",return_value=state),patch.object(app.ops,"az",side_effect=az),patch.object(app,"summary"):
+            app.consume(self.contract,self.store,self.expected,"fixture-review-1",self.work,lambda *a:calls.append(a),lambda:NOW)
+        self.assertEqual(calls[0][0], ["terraform", "apply", "-input=false", "-lock-timeout=60s", "approved.tfplan"])
+        self.assertEqual(self.store.get(self.store.plan_id).state, "CONSUMED")
+        with self.assertRaises(ContractError): self.consume()
+
+    def test_destroy_residual_failure_keeps_outcome_unknown(self):
+        self.destroy_bundle()
+        with self.assertRaises(ContractError): self.consume()
+        self.assertEqual(self.store.get(self.store.plan_id).state, "OUTCOME_UNKNOWN")
+
+    def test_destroy_rejects_pending_node_group_or_missing_base(self):
+        targets=self.expected["targets"]; az=self.destroyed_boundary()
+        state=canonical({"version":4,"lineage":"11111111-1111-4111-8111-111111111111","serial":2,"resources":[]})
+        with patch.object(app.ops,"run",return_value=state),patch.object(app.ops,"az",return_value=True),self.assertRaises(ContractError):
+            app.verify_destroyed(targets,self.work,[])
+        def missing(*args):
+            if args[:2]==("identity","show"): raise RuntimeError("Not found or forbidden")
+            return az(*args)
+        with patch.object(app.ops,"run",return_value=state),patch.object(app.ops,"az",side_effect=missing),self.assertRaises(RuntimeError):
+            app.verify_destroyed(targets,self.work,[])
+
+    def test_destroy_cannot_consume_create_approval(self):
+        expected=deepcopy(self.expected); expected["operation"]="destroy"; calls=[]
+        with self.assertRaises(ContractError): self.consume(lambda *a: calls.append(a), expected)
+        self.assertFalse(calls)
+
+    def test_destroy_approval_cannot_authorize_create(self):
+        self.destroy_bundle(); expected=deepcopy(self.expected); expected["operation"]="create"
+        with self.assertRaises(ContractError): self.consume(expected=expected)
+
+    def test_destroy_inventory_checks_real_boundary_and_query_failures(self):
+        targets=self.expected["targets"]
+        state=canonical({"version":4,"lineage":"11111111-1111-4111-8111-111111111111","serial":2,"resources":[]})
+        az=self.destroyed_boundary()
+        with patch.object(app.ops, "run", return_value=state), patch.object(app.ops, "az", side_effect=az):
+            app.verify_destroyed(targets,self.work,[])
+        for residual in (["resource"], []):
+            with patch.object(app.ops,"run",return_value=state), patch.object(app.ops,"az",side_effect=RuntimeError("denied")):
+                with self.assertRaises((ContractError, RuntimeError)): app.verify_destroyed(targets,self.work,residual)
+        state=decode(state);state["resources"]=[{"mode":"managed","type":"synthetic","instances":[]}]
+        with patch.object(app.ops,"run",return_value=canonical(state)),self.assertRaises(ContractError):
+            app.verify_destroyed(targets,self.work,[])
+
     def test_real_inventory_after_apply_reaches_consumed(self):
         targets=self.expected["targets"];commands=[];executions=[]
         def az(*args):

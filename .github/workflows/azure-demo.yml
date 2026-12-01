@@ -105,7 +105,7 @@ jobs:
       PLAN_ID: ${{ inputs.plan_id }}
       MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
       CONFIRMATION_ISSUE: ${{ inputs.confirmation_issue }}
-      PLAN_OPERATION: ${{ inputs.intent == 'CREATE' && 'create' || inputs.intent == 'UPDATE' && 'update' || 'invalid' }}
+      PLAN_OPERATION: ${{ inputs.intent == 'CREATE' && 'create' || inputs.intent == 'UPDATE' && 'update' || inputs.intent == 'DESTROY' && 'destroy' || 'invalid' }}
       PLAN_VARIABLES_JSON: ${{ secrets.WORDLE_PLAN_VARIABLES_JSON }}
       INFRA_CLIENT_ID: ${{ vars.WORDLE_APPLY_CLIENT_ID }}
       PLAN_CLIENT_ID: ${{ vars.WORDLE_PLAN_CLIENT_ID }}

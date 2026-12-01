@@ -47,7 +47,7 @@ def config(env=None):
             "Reviewed SHA differs or rerun unsupported")
     for name in ("GITHUB_RUN_ID", "CONFIRMATION_ISSUE", "CI_RUN"):
         matching(r"[1-9][0-9]*", e.get(name))
-    require(e.get("PLAN_OPERATION") in {"create", "update", "diagnose-state"}, "Unsupported supervised operation")
+    require(e.get("PLAN_OPERATION") in {"create", "update", "destroy", "diagnose-state"}, "Unsupported supervised operation")
     for name in ("ARM_CLIENT_ID", "ARM_SUBSCRIPTION_ID", "ARM_TENANT_ID", "DIAGNOSTIC_CLIENT_ID"):
         identifier(e.get(name))
     require(e["ARM_CLIENT_ID"] != e["DIAGNOSTIC_CLIENT_ID"], "Diagnostic identity cannot run infrastructure PLAN")
@@ -300,7 +300,7 @@ def diagnostic(step, component):
 
 
 def execute_plan():
-    require(os.environ.get("PLAN_OPERATION") in {"create", "update"}, "Diagnostic operation cannot execute PLAN")
+    require(os.environ.get("PLAN_OPERATION") in {"create", "update", "destroy"}, "Diagnostic operation cannot execute PLAN")
     def tf(*args): return ops.run(["terraform", *args], cwd=work)
     with diagnostic("CONFIGURATION", "python"):
         values = config(); j = journal_for_run(); work = workdir() / "terraform"
@@ -336,12 +336,14 @@ def execute_plan():
     with diagnostic("VALIDATE", "terraform"):
         tf("validate", "-no-color")
     with diagnostic("GENERATE", "terraform"):
-        tf("plan", "-input=false", "-lock-timeout=60s", "-var-file=variables.tfvars.json", "-out=approved.tfplan")
+        tf("plan", *(["-destroy"] if os.environ["PLAN_OPERATION"] == "destroy" else []),
+           "-input=false", "-lock-timeout=60s", "-var-file=variables.tfvars.json", "-out=approved.tfplan")
     with diagnostic("STATE_AFTER", "terraform"):
         compare_state(before, state_fingerprint(tf("state", "pull")))
     with diagnostic("PLAN_REVIEW", "terraform"):
         rendered = decode(tf("show", "-json", "approved.tfplan"))
-        ops.check_plan(rendered, "deploy", values, base["principalId"])
+        ops.check_plan(rendered, "destroy" if os.environ["PLAN_OPERATION"] == "destroy" else "deploy",
+                       values, base["principalId"])
         if os.environ["PLAN_OPERATION"] == "create":
             require(all(set(change["change"]["actions"]) <= {"create", "no-op"}
                         for change in rendered.get("resource_changes", []) if change.get("mode") != "data"),
