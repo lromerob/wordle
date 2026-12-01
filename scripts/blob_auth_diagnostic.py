@@ -108,7 +108,8 @@ class Blob:
     def __init__(self, token, allowed): self.token, self.allowed = token, set(allowed)
     def request(self, method, name, data=None, headers=None):
         require(name in self.allowed and method in {"GET", "PUT", "DELETE"}, "Outside exact synthetic inventory")
-        h = {"Authorization": "Bearer " + self.token, "x-ms-version": "2023-11-03"}
+        h = {"Authorization": "Bearer " + self.token, "x-ms-version": "2023-11-03",
+             "x-ms-date": flow.now().strftime("%a, %d %b %Y %H:%M:%S GMT")}
         if method == "PUT": h["x-ms-blob-type"] = "BlockBlob"
         h.update(headers or {})
         req = urllib.request.Request("https://" + flow.ACCOUNT + ".blob.core.windows.net/" + flow.CONTAINER + "/" + name, data=data, headers=h, method=method)

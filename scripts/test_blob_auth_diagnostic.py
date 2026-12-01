@@ -106,6 +106,32 @@ class DiagnosticTests(unittest.TestCase):
             with patch.object(d.urllib.request,"build_opener") as opener,self.assertRaises(ValueError):b.request("DELETE",name)
             opener.assert_not_called()
 
+    def test_real_transport_sends_required_date_and_conditional_headers(self):
+        import email.utils
+        class Response:
+            status=201;headers={"ETag":'"new"'}
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,limit):return b""
+        name=d.paths(self.j)["plan"];blob=d.Blob("synthetic-token",[name])
+        with patch.object(d.urllib.request,"build_opener") as factory:
+            factory.return_value.open.return_value=Response()
+            self.assertEqual(blob.request("PUT",name,d.PAYLOAD,{"If-None-Match":"*"})[0],201)
+            request=factory.return_value.open.call_args.args[0]
+            self.assertIsNotNone(email.utils.parsedate_to_datetime(request.get_header("X-ms-date")))
+            self.assertEqual(request.get_header("X-ms-version"),"2023-11-03")
+            self.assertEqual(request.get_header("If-none-match"),"*")
+            self.assertEqual(request.get_header("X-ms-blob-type"),"BlockBlob")
+            self.assertEqual(request.data,d.PAYLOAD)
+
+    def test_real_transport_sanitizes_unknown_error_code(self):
+        import urllib.error
+        name=d.paths(self.j)["plan"];error=urllib.error.HTTPError("https://example.invalid",403,"private-message",{"x-ms-error-code":"private-unexpected-secret"},io.BytesIO(b""))
+        with patch.object(d.urllib.request,"build_opener") as factory:
+            factory.return_value.open.side_effect=error
+            status,code,_,_=d.Blob("synthetic-token",[name]).request("GET",name)
+            self.assertEqual((status,code),(403,"OTHER_AZURE_ERROR"))
+
     def env(self):
         return {"GITHUB_REPOSITORY":"lromerob/wordle","GITHUB_REF":d.flow.BRANCH,"GITHUB_ACTOR":"lromerob","GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_WORKFLOW_REF":"lromerob/wordle/"+d.WORKFLOW+"@"+d.flow.BRANCH,"GITHUB_RUN_ATTEMPT":"1","APPROVED_SHA":"a"*40,"GITHUB_SHA":"a"*40,"GITHUB_RUN_ID":"123","CI_RUN":"12","CONFIRMATION_ISSUE":"6","ARM_SUBSCRIPTION_ID":"11111111-1111-4111-8111-111111111111","ARM_TENANT_ID":"22222222-2222-4222-8222-222222222222","PLAN_CLIENT_ID":"33333333-3333-4333-8333-333333333333","APPLY_CLIENT_ID":"44444444-4444-4444-8444-444444444444","RUNNER_TEMP":"/tmp/diagnostic","AZURE_CONFIG_DIR":"/tmp/diagnostic/wordle-blob-plan-123"}
 
