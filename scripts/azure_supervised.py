@@ -15,8 +15,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 TF = ROOT / "infra/terraform"
-ADDRESSES = {"azurerm_resource_group.wordle", "azurerm_virtual_network.wordle", "azurerm_subnet.aks",
-             "azurerm_user_assigned_identity.aks", "azurerm_role_assignment.aks_network",
+ADDRESSES = {"azurerm_virtual_network.wordle", "azurerm_subnet.aks",
+             "azurerm_role_assignment.aks_network",
              "azurerm_kubernetes_cluster.wordle"}
 BACKEND_KEYS = {"resource_group_name", "storage_account_name", "container_name", "key", "use_azuread_auth"}
 
@@ -63,6 +63,8 @@ def validate_inputs(values, backend):
     for key in ("resource_group_name", "node_resource_group_name", "cluster_name"):
         if not re.fullmatch(r"[a-zA-Z0-9_-]*wordle[a-zA-Z0-9_-]*", values[key]):
             raise ValueError("Dedicated Wordle target names required")
+    if values.get("identity_resource_group_name", "rg-wordle-state") in (values["resource_group_name"], values["node_resource_group_name"]):
+        raise ValueError("Stable AKS identity must be outside the cluster groups")
     groups = values.get("admin_group_object_ids", [])
     if not groups:
         raise ValueError("An explicitly selected Entra group is required")
@@ -200,17 +202,40 @@ def authenticate(values):
         raise ValueError("Active subscription/tenant does not match the approved target; no context switched")
 
 
+def base_resources(values):
+    """Read required administrative base; never create it or infer deployment from it."""
+    sub = values["subscription_id"]
+    group = az("group", "show", "--name", values["resource_group_name"], "--subscription", sub)
+    identity = az("identity", "show", "--name", values.get("identity_name", "id-wordle-aks"),
+                  "--resource-group", values.get("identity_resource_group_name", "rg-wordle-state"), "--subscription", sub)
+    prefix = "/subscriptions/" + sub + "/resourceGroups/"
+    expected_group = prefix + values["resource_group_name"]
+    expected_identity = prefix + values.get("identity_resource_group_name", "rg-wordle-state") + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/" + values.get("identity_name", "id-wordle-aks")
+    location = values.get("location", terraform_defaults()["location"])
+    if (str(group.get("id", "")).lower() != expected_group.lower()
+            or str(identity.get("id", "")).lower() != expected_identity.lower()
+            or group.get("location") != location or identity.get("location") != location
+            or identity.get("tenantId") != values["tenant_id"]):
+        raise ValueError("Administrative base target/region/tenant mismatch")
+    uuid.UUID(identity["principalId"])
+    return identity
+
+
 def inventory(values):
     ids = []
     for name in (values["resource_group_name"], values["node_resource_group_name"]):
+        if name == values["node_resource_group_name"] and not az("group", "exists", "--name", name, "--subscription", values["subscription_id"]):
+            continue
         rows = az("resource", "list", "--resource-group", name, "--subscription", values["subscription_id"])
         ids.extend(r["id"].lower() for r in rows)
     return sorted(ids)  # Private review file only, never emitted to stdout.
 
 
-def check_plan(plan, intent, values):
+def check_plan(plan, intent, values, principal_id=None):
     for change in plan.get("resource_changes", []):
         if change.get("mode") == "data":
+            if change["address"] not in {"data.azurerm_resource_group.wordle", "data.azurerm_user_assigned_identity.aks"}:
+                raise ValueError("Unexpected administrative data source")
             continue
         if change["address"] not in ADDRESSES:
             raise ValueError("Plan contains an unexpected managed resource")
@@ -226,8 +251,10 @@ def check_plan(plan, intent, values):
         if resource_id and not resource_id.lower().startswith(("/subscriptions/" + values["subscription_id"] +
                 "/resourcegroups/" + values["resource_group_name"]).lower()):
             raise ValueError("Resource outside the approved subscription/group")
-        if change["address"] == "azurerm_resource_group.wordle" and side.get("name") != values["resource_group_name"]:
-            raise ValueError("Wrong resource group in plan")
+        if change["address"] == "azurerm_role_assignment.aks_network":
+            expected_scope = "/subscriptions/" + values["subscription_id"] + "/resourceGroups/" + values["resource_group_name"] + "/providers/Microsoft.Network/virtualNetworks/" + values.get("vnet_name", "vnet-wordle-academic") + "/subnets/" + values.get("subnet_name", "snet-aks")
+            if side.get("scope", "").lower() != expected_scope.lower() or not principal_id or side.get("principal_id", "").lower() != principal_id.lower() or not side.get("role_definition_id", "").lower().endswith("/4d97b98b-1d4f-4787-a291-c67834d212e7"):
+                raise ValueError("Wrong network role, principal or subnet")
         if change["address"] == "azurerm_kubernetes_cluster.wordle":
             if side.get("name") != values["cluster_name"] or side.get("resource_group_name") != values["resource_group_name"]:
                 raise ValueError("Wrong AKS target in plan")
@@ -253,6 +280,7 @@ def operate(action, work, confirmation, approved_sha=None, budget=False, invento
     if action in ("plan", "plan-destroy"):
         if plan_file.exists() or (work / "review.json").exists():
             raise ValueError("Existing plan must be preserved; use another prepared workspace")
+        base = base_resources(values)
         tf("init", "-input=false", "-backend-config=backend.hcl")
         # init may complete platform hashes in this private copy only.
         marker["fingerprint"] = fingerprint(work)
@@ -265,7 +293,7 @@ def operate(action, work, confirmation, approved_sha=None, budget=False, invento
             args.append("-destroy")
         tf(*args)
         plan = json.loads(tf("show", "-json", "approved.tfplan"))
-        check_plan(plan, intent, values)
+        check_plan(plan, intent, values, base["principalId"])
         (work / "review.txt").write_bytes(tf("show", "-no-color", "approved.tfplan"))
         receipt = {"intent": intent, "plan_sha256": sha(plan_file.read_bytes()), "fingerprint": fingerprint(work)}
         if intent == "destroy":
@@ -281,7 +309,8 @@ def operate(action, work, confirmation, approved_sha=None, budget=False, invento
         if receipt["fingerprint"] != fingerprint(work):
             raise ValueError("Plan configuration changed after review")
         plan = json.loads(tf("show", "-json", "approved.tfplan"))
-        check_plan(plan, receipt["intent"], values)
+        base = base_resources(values)
+        check_plan(plan, receipt["intent"], values, base["principalId"])
         if receipt["intent"] == "destroy":
             current = sha(json.dumps(inventory(values), indent=2).encode())
             if inventory_sha != receipt.get("inventory_sha256") or current != inventory_sha:

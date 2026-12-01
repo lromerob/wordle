@@ -213,6 +213,12 @@ class PlanTests(unittest.TestCase):
         def az(*args):
             if args[:3]==("storage","container","show"):
                 return {"properties":{"publicAccess":"blob" if public_container else None}}
+            if args[:2] == ("group", "show"):
+                return {"id":"/subscriptions/"+self.values["subscription_id"]+"/resourceGroups/"+self.values["resource_group_name"],"location":"swedencentral"}
+            if args[:2] == ("identity", "show"):
+                return {"id":"/subscriptions/"+self.values["subscription_id"]+"/resourceGroups/rg-wordle-state/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-wordle-aks","location":"swedencentral","tenantId":self.values["tenant_id"],"principalId":"11111111-1111-4111-8111-111111111111"}
+            if args[:2] == ("group", "exists"): return False
+            if args[:2] == ("resource", "list"): return []
             return {"accessToken":"synthetic-token"}
         j={"opening_verified":True,"baseline":self.baseline,"ip":"1.1.1.1", "inputs_sha256":digest(canonical(self.values))}
         with patch.object(flow,"workdir",return_value=self.work),patch.object(flow,"journal_for_run",return_value=j),             patch.object(flow,"account",return_value={}),patch.object(flow,"boundary",return_value=flow.opened(self.baseline,"1.1.1.1")),             patch.object(flow,"outward_ip",return_value="1.1.1.1"),patch.object(flow.ops,"run",side_effect=command),             patch.object(flow.ops,"az",side_effect=az),patch.object(flow,"PlanBlobStore",return_value=store),patch.object(flow,"summary"):

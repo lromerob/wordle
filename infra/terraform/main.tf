@@ -5,46 +5,55 @@ locals {
   })
 }
 
-resource "azurerm_resource_group" "wordle" {
-  name     = var.resource_group_name
-  location = var.location
-  tags     = local.tags
+# Administrative base: never created or destroyed by this module.
+data "azurerm_resource_group" "wordle" {
+  name = var.resource_group_name
+  lifecycle {
+    postcondition {
+      condition     = self.location == var.location
+      error_message = "The administrative resource group must match the approved region."
+    }
+  }
 }
 
 resource "azurerm_virtual_network" "wordle" {
   name                = var.vnet_name
-  location            = azurerm_resource_group.wordle.location
-  resource_group_name = azurerm_resource_group.wordle.name
+  location            = data.azurerm_resource_group.wordle.location
+  resource_group_name = data.azurerm_resource_group.wordle.name
   address_space       = ["10.10.0.0/16"]
   tags                = local.tags
 }
 
 resource "azurerm_subnet" "aks" {
   name                 = var.subnet_name
-  resource_group_name  = azurerm_resource_group.wordle.name
+  resource_group_name  = data.azurerm_resource_group.wordle.name
   virtual_network_name = azurerm_virtual_network.wordle.name
   address_prefixes     = ["10.10.0.0/24"]
 }
 
-resource "azurerm_user_assigned_identity" "aks" {
+data "azurerm_user_assigned_identity" "aks" {
   name                = var.identity_name
-  location            = azurerm_resource_group.wordle.location
-  resource_group_name = azurerm_resource_group.wordle.name
-  tags                = local.tags
+  resource_group_name = var.identity_resource_group_name
+  lifecycle {
+    postcondition {
+      condition     = self.location == var.location
+      error_message = "The administrative AKS identity must match the approved region."
+    }
+  }
 }
 
 # Grant only subnet networking permissions before creating the AKS control plane.
 resource "azurerm_role_assignment" "aks_network" {
   scope                            = azurerm_subnet.aks.id
   role_definition_name             = "Network Contributor"
-  principal_id                     = azurerm_user_assigned_identity.aks.principal_id
+  principal_id                     = data.azurerm_user_assigned_identity.aks.principal_id
   skip_service_principal_aad_check = true
 }
 
 resource "azurerm_kubernetes_cluster" "wordle" {
   name                              = var.cluster_name
-  location                          = azurerm_resource_group.wordle.location
-  resource_group_name               = azurerm_resource_group.wordle.name
+  location                          = data.azurerm_resource_group.wordle.location
+  resource_group_name               = data.azurerm_resource_group.wordle.name
   node_resource_group               = var.node_resource_group_name
   dns_prefix                        = var.dns_prefix
   kubernetes_version                = var.kubernetes_version
@@ -74,7 +83,7 @@ resource "azurerm_kubernetes_cluster" "wordle" {
 
   identity {
     type         = "UserAssigned"
-    identity_ids = [azurerm_user_assigned_identity.aks.id]
+    identity_ids = [data.azurerm_user_assigned_identity.aks.id]
   }
 
   azure_active_directory_role_based_access_control {

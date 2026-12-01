@@ -315,6 +315,12 @@ def execute_plan():
         container = ops.az("storage", "container", "show", "--account-name", ACCOUNT, "--name", CONTAINER, "--auth-mode", "login")
         require("publicAccess" in container.get("properties", {}) and container["properties"]["publicAccess"] is None,
                 "Existing private plan container required")
+    with diagnostic("BASE_VERIFY", "azure-cli"):
+        base = ops.base_resources(values)
+        if os.environ["PLAN_OPERATION"] == "create":
+            require(not ops.inventory(values), "Initial PLAN requires no ephemeral resources")
+            require(not ops.az("group", "exists", "--name", values["node_resource_group_name"],
+                               "--subscription", values["subscription_id"]), "Initial PLAN requires no pre-existing node group")
     with diagnostic("LOCK_READ", "python"):
         lock = (work / ".terraform.lock.hcl").read_bytes()
     with diagnostic("BACKEND_INIT", "terraform"):
@@ -335,7 +341,7 @@ def execute_plan():
         compare_state(before, state_fingerprint(tf("state", "pull")))
     with diagnostic("PLAN_REVIEW", "terraform"):
         rendered = decode(tf("show", "-json", "approved.tfplan"))
-        ops.check_plan(rendered, "deploy", values)
+        ops.check_plan(rendered, "deploy", values, base["principalId"])
         if os.environ["PLAN_OPERATION"] == "create":
             require(all(set(change["change"]["actions"]) <= {"create", "no-op"}
                         for change in rendered.get("resource_changes", []) if change.get("mode") != "data"),

@@ -28,7 +28,7 @@ function Set-EmergencyTarget([string]$File,[string]$Work) {
     $script:Config=$cfg;$script:Sub=$cfg.subscription_id;$script:Tenant=$cfg.tenant_id;$script:User=$cfg.operator_object_id
     $script:TargetPath=[IO.Path]::GetFullPath($File);$script:Dir=[IO.Path]::GetFullPath($Work)
 }
-$script:Addresses=@('azurerm_resource_group.wordle','azurerm_virtual_network.wordle','azurerm_subnet.aks','azurerm_user_assigned_identity.aks','azurerm_role_assignment.aks_network','azurerm_kubernetes_cluster.wordle')
+$script:Addresses=@('azurerm_virtual_network.wordle','azurerm_subnet.aks','azurerm_role_assignment.aks_network','azurerm_kubernetes_cluster.wordle')
 function Field($o,$k,$default=$null) {
     if($null -eq $o){return $default};$p=$o.PSObject.Properties[$k]
     if($null -ne $p){return $p.Value};return $default
@@ -90,10 +90,25 @@ function Backend {
     if($b.properties.lease.status -ne 'unlocked' -or $b.properties.lease.state -ne 'available' -or (Field (Field $b 'metadata') 'terraformlockid')){throw 'STATE_LOCKED'}
     return [string]$b.properties.etag
 }
+function Base {
+    $rg=Invoke-WordleAzureCli @('group','show','--name',$script:Config.resource_group_name,'--subscription',$script:Sub)
+    $identity=Invoke-WordleAzureCli @('identity','show','--name',$script:Config.identity_name,'--resource-group','rg-wordle-state','--subscription',$script:Sub)
+    $prefix='/subscriptions/'+$script:Sub+'/resourceGroups/'
+    if($rg.id -ne ($prefix+$script:Config.resource_group_name) -or
+       $identity.id -ne ($prefix+'rg-wordle-state/providers/Microsoft.ManagedIdentity/userAssignedIdentities/'+$script:Config.identity_name) -or
+       $identity.tenantId -ne $script:Tenant){throw 'BASE_TARGET_MISMATCH'}
+    [void][guid]::Parse($identity.principalId)
+    return $identity
+}
 function State {
     $items=@((Tf @('state','list')) -split '\r?\n'|Where-Object{$_.Trim()}|ForEach-Object{$_.Trim()})
-    foreach($a in $items){if($a -notin $script:Addresses){throw 'UNEXPECTED_STATE_RESOURCE'}}
-    return $items
+    $managed=@()
+    foreach($a in $items){
+        if($a -in @('data.azurerm_resource_group.wordle','data.azurerm_user_assigned_identity.aks')){continue}
+        if($a -notin $script:Addresses){throw 'UNEXPECTED_STATE_RESOURCE'}
+        $managed+=$a
+    }
+    return $managed
 }
 function Inventory {
     $r=@(Invoke-WordleAzureCli @('resource','list','--subscription',$script:Sub))
@@ -116,12 +131,11 @@ function CheckPlan($p,[string[]]$State,$i) {
     if((Field $p 'errored' $false) -or @(Field $p 'deferred_changes' @()).Count){throw 'INCOMPLETE_PLAN'}
     $prefix=('/subscriptions/'+$script:Sub+('/resourceGroups/'+$script:Config.resource_group_name)).ToLowerInvariant()
     $suffix=@{
-        'azurerm_resource_group.wordle'=''
         'azurerm_virtual_network.wordle'=('/providers/Microsoft.Network/virtualNetworks/'+$script:Config.vnet_name)
         'azurerm_subnet.aks'=('/providers/Microsoft.Network/virtualNetworks/'+$script:Config.vnet_name+'/subnets/'+$script:Config.subnet_name)
-        'azurerm_user_assigned_identity.aks'=('/providers/Microsoft.ManagedIdentity/userAssignedIdentities/'+$script:Config.identity_name)
         'azurerm_kubernetes_cluster.wordle'=('/providers/Microsoft.ContainerService/managedClusters/'+$script:Config.cluster_name)
     }
+    $identity=Base
     $seen=@();$ids=@()
     foreach($ch in @(Field $p 'resource_changes' @())){
         if((Field $ch 'mode' 'managed') -ne 'managed'){continue}
@@ -136,7 +150,9 @@ function CheckPlan($p,[string[]]$State,$i) {
         }else{
             $scope=([string](Field $ch.change.before 'scope' '')).ToLowerInvariant()
             $subnet=$prefix+'/providers/microsoft.network/virtualnetworks/'+$script:Config.vnet_name.ToLowerInvariant()+'/subnets/'+$script:Config.subnet_name.ToLowerInvariant()
-            if($scope -ne $subnet -or $id -notmatch ('^'+[regex]::Escape($subnet)+'/providers/microsoft.authorization/roleassignments/[0-9a-f-]+$')){throw 'WRONG_ROLE_SCOPE'}
+            if((Field $ch.change.before 'principal_id') -ne $identity.principalId -or
+               (Field $ch.change.before 'role_definition_id' '') -notmatch '/4d97b98b-1d4f-4787-a291-c67834d212e7$' -or
+               $scope -ne $subnet -or $id -notmatch ('^'+[regex]::Escape($subnet)+'/providers/microsoft.authorization/roleassignments/[0-9a-f-]+$')){throw 'WRONG_ROLE_SCOPE'}
         }
         $seen+=$ch.address;$ids+=$id
     }
@@ -158,9 +174,9 @@ function Audit($Event,$Result){
     Add-Content -LiteralPath $script:Audit -Encoding UTF8 -Value ($row|ConvertTo-Json -Compress)
 }
 function Clean {
-    $s=@(State);$i=Inventory;$null=Backend
+    $s=@(State);$i=Inventory;$null=Backend;$null=Base
     $clusters=@(Invoke-WordleAzureCli @('aks','list','--subscription',$script:Sub))
-    if($s.Count -or $i.resources.Count -or $i.groups.Count -or
+    if($s.Count -or $i.resources.Count -or @($i.groups|Where-Object{$_.name -eq $script:Config.node_resource_group_name}).Count -or
        @($clusters|Where-Object{$_.name -eq $script:Config.cluster_name -and $_.resourceGroup -eq $script:Config.resource_group_name}).Count){return 'PARTIAL CLEANUP'}
     # Every pre-delete ID is checked against the subscription inventory after apply.
     $all=@(Invoke-WordleAzureCli @('resource','list','--subscription',$script:Sub))
@@ -181,7 +197,7 @@ function Start-Emergency([bool]$Destroy,[string]$InputFile,[string]$ExplicitTerr
         Audit 'start' 'STARTED'
         $v=Tf @('version','-json')|ConvertFrom-Json
         if($v.terraform_version -ne '1.9.8' -or (Field $v.provider_selections 'registry.terraform.io/hashicorp/azurerm') -ne '4.50.0'){throw 'VERSION_MISMATCH'}
-        Context;$null=Backend;$state=@(State);$i=Inventory
+        Context;$null=Backend;$null=Base;$state=@(State);$i=Inventory
         $script:ObservedIds=@($i.resources|ForEach-Object{$_.id})
         Write-Host "WORDLE TFG - $script:Mode"
         Write-Host "Tenant: $script:Tenant; suscripcion: $script:Sub; backend aprobado OK."
@@ -196,8 +212,8 @@ function Start-Emergency([bool]$Destroy,[string]$InputFile,[string]$ExplicitTerr
         $script:Input=[IO.Path]::GetFullPath($InputFile)
         if($script:Input.StartsWith(($script:Root+[IO.Path]::DirectorySeparatorChar),[StringComparison]::OrdinalIgnoreCase)){throw 'EXTERNAL_VARIABLES_REQUIRED'}
         $vars=Get-Content -Raw -LiteralPath $script:Input|ConvertFrom-Json
-        foreach($pair in @(@('subscription_id',$script:Sub),@('tenant_id',$script:Tenant),@('resource_group_name',$script:Config.resource_group_name),@('node_resource_group_name',$script:Config.node_resource_group_name),@('cluster_name',$script:Config.cluster_name))){
-            if((Field $vars $pair[0]) -ne $pair[1]){throw 'VARIABLES_TARGET_MISMATCH'}
+        foreach($pair in @(@('subscription_id',$script:Sub),@('tenant_id',$script:Tenant),@('resource_group_name',$script:Config.resource_group_name),@('node_resource_group_name',$script:Config.node_resource_group_name),@('cluster_name',$script:Config.cluster_name),@('identity_resource_group_name','rg-wordle-state'))){
+            if((Field $vars $pair[0] $(if($pair[0] -eq 'identity_resource_group_name'){'rg-wordle-state'}else{$null})) -ne $pair[1]){throw 'VARIABLES_TARGET_MISMATCH'}
         }
         $declared=@([regex]::Matches((Get-Content -Raw -LiteralPath (Join-Path $script:Dir 'variables.tf')),'variable "([^"]+)"')|ForEach-Object{$_.Groups[1].Value})
         foreach($k in $vars.PSObject.Properties.Name){if($k -notin $declared){throw 'UNEXPECTED_VARIABLE'}}

@@ -1,6 +1,6 @@
 output "resource_group_name" {
-  description = "Resource group owned by this temporary environment."
-  value       = azurerm_resource_group.wordle.name
+  description = "Administrative resource group retained after destruction."
+  value       = data.azurerm_resource_group.wordle.name
 }
 
 output "cluster_name" {
@@ -25,5 +25,5 @@ output "subnet_id" {
 
 output "control_plane_identity_principal_id" {
   description = "Managed identity principal, not a credential."
-  value       = azurerm_user_assigned_identity.aks.principal_id
+  value       = data.azurerm_user_assigned_identity.aks.principal_id
 }

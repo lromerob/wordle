@@ -15,7 +15,7 @@ variable "location" {
 }
 
 variable "resource_group_name" {
-  description = "Dedicated resource group; must not contain unrelated resources."
+  description = "Existing administrative resource group; retained after destruction."
   type        = string
   default     = "rg-wordle-academic"
 }
@@ -48,6 +48,16 @@ variable "subnet_name" {
   description = "AKS node subnet name."
   type        = string
   default     = "snet-aks"
+}
+
+variable "identity_resource_group_name" {
+  description = "Existing administrative group holding the stable AKS identity; outside the ephemeral group."
+  type        = string
+  default     = "rg-wordle-state"
+  validation {
+    condition     = var.identity_resource_group_name != var.resource_group_name && var.identity_resource_group_name != var.node_resource_group_name
+    error_message = "Keep the stable identity outside both cluster resource groups."
+  }
 }
 
 variable "identity_name" {

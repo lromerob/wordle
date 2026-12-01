@@ -119,7 +119,7 @@ class ReadinessTests(unittest.TestCase):
             self.assertNotEqual(marker["fingerprint"],supervised.fingerprint(work))
 
     def test_no_deletion_in_create_plan(self):
-        plan={"resource_changes":[{"mode":"managed","address":"azurerm_resource_group.wordle",
+        plan={"resource_changes":[{"mode":"managed","address":"azurerm_virtual_network.wordle",
             "change":{"actions":["delete"],"before":{"name":"rg-wordle-academic"}}}]}
         with self.assertRaises(ValueError):supervised.check_plan(plan,"deploy",self.values)
         supervised.check_plan(plan,"destroy",self.values)

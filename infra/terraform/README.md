@@ -4,8 +4,8 @@ Estado: configuraciÃ³n AKS preparada para Sweden Central, sin despliegue AKS val
 
 ## Arquitectura y lÃ­mites
 
-- Un Resource Group dedicado, VNet 10.10.0.0/16 y subred AKS 10.10.0.0/24.
-- Identidad administrada de usuario para el control plane. Network Contributor Ãºnicamente sobre la subred, creado antes de AKS mediante depends_on. AKS administra ademÃ¡s su identidad de kubelet y los permisos de su grupo de nodos; no se conceden permisos sobre toda la suscripciÃ³n a la identidad del clÃºster.
+- Resource Group administrativo preexistente rg-wordle-academic, conservado tras DESTROY. Terraform gestiona VNet 10.10.0.0/16 y subred AKS 10.10.0.0/24.
+- Identidad administrada estable preexistente para el control plane, id-wordle-aks en rg-wordle-state (identity_resource_group_name), conservada tras DESTROY. Network Contributor Ãºnicamente sobre la subred, creado antes de AKS mediante depends_on. AKS administra ademÃ¡s su identidad de kubelet y los permisos de su grupo de nodos; no se conceden permisos sobre toda la suscripciÃ³n a la identidad del clÃºster.
 - AKS Base/Free sin SLA financiero; un pool Linux System parametrizado. Valor inicial: dos Standard_D4s_v5 y discos OS administrados de 64 GB. Sin autoscaler, pools adicionales ni zonas configuradas. Las cargas acadÃ©micas pueden compartir este pool; no es una recomendaciÃ³n de alta disponibilidad.
 - Azure CNI Overlay, pods 10.244.0.0/16 y Services 10.20.0.0/16. Revisar solapamientos antes de conectar redes existentes. No se declara una polÃ­tica de aislamiento de pods.
 - API pÃºblica restringida a api_authorized_cidrs obligatorios. AutenticaciÃ³n Microsoft Entra administrada, Kubernetes RBAC y grupos administradores preexistentes. Cuentas locales deshabilitadas; no se emiten outputs de kubeconfig, certificados o claves.
@@ -71,7 +71,7 @@ Las dos candidatas satisfacen nominalmente los mÃ­nimos CPU/RAM de System y mant
 
 - versions.tf: versiones y backend azurerm parcial, con use_azuread_auth=true.
 - providers.tf: proveedor sin registro automÃ¡tico ni credenciales incrustadas.
-- main.tf: seis recursos declarados y dependencias.
+- main.tf: cuatro recursos gestionados y dos fuentes de datos administrativas, con dependencias.
 - variables.tf / outputs.tf: parÃ¡metros y outputs sin credenciales.
 - terraform.tfvars.example / azure-variables.example.json: tenant y grupo aprobados, suscripciÃ³n pendiente de completar explÃ­citamente y acceso API bloqueado hasta aprobaciÃ³n.
 - backend.hcl.example / azure-backend.example.json: coordenadas aprobadas del backend existente; no crean Storage.
@@ -209,3 +209,29 @@ destroy, descarga de proveedores ni acceso al backend. Esta ediciÃ³n es solo loc
   sus comandos de infraestructura no estÃ¡n autorizados por esta preparaciÃ³n.
 - Pendientes: /32 y aprobaciÃ³n explÃ­cita, revisiÃ³n de presupuesto/ventana y restantes
   gates; init/plan y cualquier despliegue requieren autorizaciÃ³n separada.
+
+
+## FIN-17-CD-APPLY-BASE-INFRA-01 — modelo vigente, 01/12/2026
+
+La alternativa B sustituye el ciclo histórico de RG/UAMI gestionados: RG académico y
+UAMI son data sources. Deben existir con región swedencentral antes de PLAN; no basta
+con disponer del backend. La UAMI vive fuera de ambos grupos del clúster para evitar
+que permisos del runner sobre el RG académico permitan modificar su federación.
+No se alteran SKU, pools, red, versión, backend ni restricciones API.
+
+Terraform destruye únicamente AKS, Network Contributor sobre la subred, subred y VNet.
+AKS administra el grupo de nodos: no precrearlo ni conservarlo después de DESTROY.
+El RG académico debe quedar vacío; la UAMI, backend y artefactos privados se conservan.
+La retirada administrativa final de base requiere autorización independiente.
+
+El estado remoto fue leído el 01/12/2026: serial 6, cero recursos gestionados.
+Por ello no se requirió migración de estado. No quitar recursos de un estado poblado:
+si aparecen RG/UAMI gestionados, detenerse y preparar transición autorizada separada.
+Cambiar configuración/SHA invalida planes históricos; no reutilizar sus evidencias como
+validación del modelo nuevo. El runbook CD conserva la decisión RBAC y el bootstrap
+pendiente. Código local y pruebas offline no acreditan permisos reales ni AKS funcional.
+
+Recuperación independiente: docs/operations/FIN-AKS-EMERGENCY-TEARDOWN.md, instrucciones
+vigentes BASE-INFRA. Regenerar y revisar la copia externa de fuentes/lock antes de
+una futura ejecución; no usar la copia histórica de seis recursos. Ningún comando
+PLAN/APPLY/DESTROY está autorizado por esta documentación.

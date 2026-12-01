@@ -1,3 +1,7 @@
+> Modelo vigente desde 01/12/2026: consultar la sección BASE-INFRA al final antes
+> de ejecutar comandos. Se conservan RG académico y UAMI estable; las evidencias
+> antiguas de seis recursos corresponden al modelo anterior.
+
 # Wordle â€” Retirada de emergencia sin IA
 
 Preparado el 17/11/2026. **No se ha ejecutado contra Azure.**
@@ -164,9 +168,9 @@ No requiere el helper Python.
 5. Local/versiones y lectura de estado:
        & $Tf version -json
        & $Tf state list
-   Exigir 1.9.8/4.50.0. Solo seis direcciones permitidas:
-   azurerm_resource_group.wordle, azurerm_virtual_network.wordle, azurerm_subnet.aks,
-   azurerm_user_assigned_identity.aks, azurerm_role_assignment.aks_network,
+   Exigir 1.9.8/4.50.0. Sólo cuatro direcciones gestionadas permitidas (data sources base excluidos):
+   azurerm_virtual_network.wordle, azurerm_subnet.aks,
+   azurerm_role_assignment.aks_network,
    azurerm_kubernetes_cluster.wordle. Subconjunto permitido para create parcial.
    Si estado vacÃ­o, NO plan/apply: comprobar RG/recursos residuales y backend.
 6. Inventario de lectura con az group list, az resource list y az aks list,
@@ -319,3 +323,52 @@ Comandos futuros documentados, NO ejecutados:
 
 La configuraciÃ³n histÃ³rica no acredita estado Azure actual. El backend identificado
 permanece independiente de los RG efÃ­meros; verificarlo de nuevo antes de actuar.
+
+
+## BASE-INFRA — procedimiento vigente, 01/12/2026
+
+RG rg-wordle-academic y UAMI id-wordle-aks en rg-wordle-state son administrativos.
+No pertenecen a los cuatro recursos gestionados ni se eliminan por DESTROY. Los
+outputs del módulo conservan las referencias de base. La subred/Network Contributor
+siguen gestionados y el rol debe apuntar al principal actual de esa UAMI y sólo a
+snet-aks; el script rechaza un rol/principal/scope distinto. Data sources de RG/UAMI
+pueden figurar en state list, pero no se interpretan como recursos a destruir.
+
+Antes de ejecutar sin Codex: disponer de Terraform 1.9.8/Azure CLI, sesión humana
+Entra y permisos de datos del backend, infraestructura y eliminación condicionada
+del rol; comprobar suscripción/tenant/operador, inputs privados y workspace default.
+Actualizar la copia externa de .tf/lock desde la versión revisada actual, sin copiar
+.terraform ni estado. Si su inventario incluye RG/UAMI gestionados, detenerse: no
+hacer state rm/mv/import ni intentar el teardown con contrato nuevo. No sobrescribir
+los inputs privados automáticamente. identity_resource_group_name debe ser
+rg-wordle-state para este procedimiento; si se cambia, revisar el target y contrato
+antes de ejecutar. Variables omitidas usan ese default; no se infieren credenciales.
+
+Comandos FUTUROS, sólo tras autorización de la operación correspondiente:
+```powershell
+$Repo = 'C:\WordleTFG\repo'
+$Target = 'C:\WordleTFG\recovery\inputs\target.json'
+$Variables = 'C:\WordleTFG\recovery\inputs\variables.json'
+$Workspace = 'C:\WordleTFG\recovery\workspace'
+# Verificar herramientas y contexto; no cambiar de suscripción automáticamente.
+az account show --query '{state:state,userType:user.type}' -o json
+# El workspace humano debe estar actualizado e inicializado bajo autorización aparte.
+& "$Repo\infra\scripts\Invoke-AksEmergencyTeardown.ps1" -Preflight -TargetFile $Target -WorkDirectory $Workspace
+# Sólo después de revisión de inventario/plan y autorización independiente de retirada:
+& "$Repo\infra\scripts\Invoke-AksEmergencyTeardown.ps1" -Teardown -TargetFile $Target -WorkDirectory $Workspace -VariablesFile $Variables
+```
+
+El script valida backend/lease antes de actuar; exige plan guardado, hash, contexto e
+inventario sin deriva y confirmación humana. No fuerza leases ni elimina mutex de CD:
+si hay lock, APPLY incierto o coordinación CONSUMING/OUTCOME_UNKNOWN, detenerse y
+reconciliar runner, estado, inventario privado y resultados antes de autorizar retirada.
+No repetir el plan binario tras fallo. Mantener el firewall Deny; cualquier excepción
+temporal requiere apertura/cierre manual aprobados y comparación exacta del baseline,
+sin ampliar reglas ni abrir API globalmente.
+
+CLEAN ahora exige state gestionado vacío, cero recursos en RG académico y node RG,
+node RG ausente, ausencia de clúster objetivo y de todos los IDs observados antes de
+retirada; comprueba además existencia de la base correcta. RG académico vacío y UAMI
+conservados no son residuales. La ausencia de AKS por sí sola no acredita limpieza.
+Verificar backend/artefactos conservados y costes diferidos. Recuperación adaptada y
+probada offline; readiness humana real pendiente de herramientas, bootstrap y acceso.

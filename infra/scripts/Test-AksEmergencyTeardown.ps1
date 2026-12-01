@@ -33,9 +33,9 @@ function Native([string]$Tool,[string[]]$Arguments){
             }
             'state' {
                 if($script:Case -eq 'state-inaccessible'){throw 'STATE_UNAVAILABLE'}
-                if($script:Applied -or $script:Case -in @('empty','empty-orphan')){return ''}
+                if($script:Applied -or $script:Case -in @('empty','empty-orphan','node-group-residual')){return 'data.azurerm_resource_group.wordle' + [Environment]::NewLine + 'data.azurerm_user_assigned_identity.aks'}
                 if($script:Case -eq 'unexpected-state'){return 'azurerm_storage_account.foreign'}
-                return 'azurerm_resource_group.wordle'
+                return 'azurerm_virtual_network.wordle'
             }
             'validate' {return 'valid'}
             'plan' {
@@ -45,7 +45,7 @@ function Native([string]$Tool,[string[]]$Arguments){
                 return 'Plan: 1 to destroy'
             }
             'show' {
-                $address='azurerm_resource_group.wordle';$id='/subscriptions/'+$script:Sub+'/resourceGroups/rg-wordle-academic';$actions=@('delete')
+                $address='azurerm_virtual_network.wordle';$id='/subscriptions/'+$script:Sub+'/resourceGroups/rg-wordle-academic/providers/Microsoft.Network/virtualNetworks/vnet-wordle-academic';$actions=@('delete')
                 if($script:Case -eq 'backend-plan'){$id='/subscriptions/'+$script:Sub+'/resourceGroups/rg-wordle-state'}
                 if($script:Case -eq 'unexpected-plan'){$address='azurerm_storage_account.foreign'}
                 if($script:Case -eq 'unexpected-actions'){$actions=@('update')}
@@ -74,10 +74,18 @@ function Native([string]$Tool,[string[]]$Arguments){
         return '[]'
     }
     if($a[0] -eq 'group'){
-        if($a[1] -eq 'show'){return '{"name":"rg-wordle-state"}'}
-        if($script:Applied -and $script:Case -ne 'partial-cleanup'){return '[]'}
-        if($script:Case -eq 'empty'){return '[]'}
+        if($a[1] -eq 'show'){
+            $name=$a[3]
+            if($name -eq 'rg-wordle-academic' -and $script:Case -eq 'missing-base'){throw 'BASE_MISSING'}
+            return (@{name=$name;id='/subscriptions/'+$script:Sub+'/resourceGroups/'+$name}|ConvertTo-Json -Compress)
+        }
+
+        if($script:Case -eq 'node-group-residual'){return '[{"name":"rg-wordle-academic"},{"name":"rg-wordle-academic-nodes"}]'}
         return '[{"name":"rg-wordle-academic"}]'
+    }
+    if($a[0] -eq 'identity'){
+        if($script:Case -eq 'missing-identity'){throw 'BASE_IDENTITY_MISSING'}
+        return (@{id='/subscriptions/'+$script:Sub+'/resourceGroups/rg-wordle-state/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-wordle-aks';tenantId=$script:Tenant;principalId='44444444-4444-4444-8444-444444444444'}|ConvertTo-Json -Compress)
     }
     if($a[0] -eq 'aks'){return '[]'}
     if($a[0] -eq 'storage'){
@@ -97,7 +105,7 @@ $cases=@(
     @('wrong-version','ERROR',$false),@('az-missing','ERROR',$false),
     @('wrong-tenant','ERROR',$false),@('wrong-subscription','ERROR',$false),
     @('wrong-backend','ERROR',$false),@('state-inaccessible','ERROR',$false),
-    @('empty','CLEAN',$true),@('expected-state','PREFLIGHT OK',$false),
+    @('missing-base','ERROR',$false),@('missing-identity','ERROR',$false),@('empty','CLEAN',$true),@('node-group-residual','PARTIAL CLEANUP',$true),@('expected-state','PREFLIGHT OK',$false),
     @('unexpected-state','ERROR',$true),@('backend-plan','ERROR',$true),
     @('backend-lock','ERROR',$true),@('mfa','ERROR',$false),@('network','ERROR',$false),
     @('wrong-confirmation','ERROR',$true),@('correct-confirmation','CLEAN',$true),
@@ -145,22 +153,31 @@ try{
     }
 
     $prefix='/subscriptions/'+$script:Sub+'/resourceGroups/rg-wordle-academic'
-    $paths=@('', '/providers/Microsoft.Network/virtualNetworks/vnet-wordle-academic', '/providers/Microsoft.Network/virtualNetworks/vnet-wordle-academic/subnets/snet-aks', '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-wordle-aks', '/providers/Microsoft.Network/virtualNetworks/vnet-wordle-academic/subnets/snet-aks/providers/Microsoft.Authorization/roleAssignments/11111111-1111-4111-8111-111111111111', '/providers/Microsoft.ContainerService/managedClusters/aks-wordle-academic')
+    $paths=@('/providers/Microsoft.Network/virtualNetworks/vnet-wordle-academic', '/providers/Microsoft.Network/virtualNetworks/vnet-wordle-academic/subnets/snet-aks', '/providers/Microsoft.Network/virtualNetworks/vnet-wordle-academic/subnets/snet-aks/providers/Microsoft.Authorization/roleAssignments/11111111-1111-4111-8111-111111111111', '/providers/Microsoft.ContainerService/managedClusters/aks-wordle-academic')
     $changes=@()
-    for($j=0;$j -lt 6;$j++){
+    for($j=0;$j -lt 4;$j++){
         $before=@{id=$prefix+$paths[$j]}
-        if($j -eq 4){$before.scope=$prefix+$paths[2]}
+        if($j -eq 2){$before.scope=$prefix+$paths[1];$before.principal_id='44444444-4444-4444-8444-444444444444';$before.role_definition_id='/subscriptions/'+$script:Sub+'/providers/Microsoft.Authorization/roleDefinitions/4d97b98b-1d4f-4787-a291-c67834d212e7'}
         $changes+=@{address=$script:Addresses[$j];mode='managed';change=@{actions=@('delete');before=$before}}
     }
     $plan=@{resource_changes=$changes}|ConvertTo-Json -Depth 12|ConvertFrom-Json
     $inventory=@{resources=@();groups=@()}
-    if(@(CheckPlan $plan $script:Addresses $inventory).Count -ne 6){throw 'Full deployment plan not accepted'}
-    $passed++;Write-Host 'PASS complete-six-resource-plan (OFFLINE)'
+    if(@(CheckPlan $plan $script:Addresses $inventory).Count -ne 4){throw 'Full deployment plan not accepted'}
+    $passed++;Write-Host 'PASS complete-four-resource-plan (OFFLINE)'
+    foreach($field in @('principal_id','role_definition_id','scope')){
+        $original=$plan.resource_changes[2].change.before.$field
+        $plan.resource_changes[2].change.before.$field='wrong'
+        $rejected=$false
+        try{$null=CheckPlan $plan $script:Addresses $inventory}catch{$rejected=$true}
+        if(-not $rejected){throw 'Unsafe network role accepted'}
+        $plan.resource_changes[2].change.before.$field=$original
+    }
+    $passed++;Write-Host 'PASS network-role-principal-scope (OFFLINE)'
     $subset=$script:Addresses[0..2];$plan=@{resource_changes=$changes[0..2]}|ConvertTo-Json -Depth 12|ConvertFrom-Json
     if(@(CheckPlan $plan $subset $inventory).Count -ne 3){throw 'Partial deployment plan not accepted'}
     $passed++;Write-Host 'PASS partial-three-resource-plan (OFFLINE)'
 
-    Write-Host "$passed / 28 offline cases passed; zero native processes."
+    Write-Host "$passed / 32 offline cases passed; zero native processes."
 }finally{
     $script:Root=$originalRoot;$env:LOCALAPPDATA=$originalLocal
     # Only this test's verified temporary tree, never repository or cloud resources.

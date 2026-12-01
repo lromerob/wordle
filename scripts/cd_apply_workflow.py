@@ -174,6 +174,7 @@ def check():
 
 def runtime(store, work, values):
     def tf(*args): return ops.run(["terraform",*args],cwd=work)
+    ops.base_resources(values)
     snap = store.bundle(); m = snap.manifest()
     require(decode(tf("version","-json"))["terraform_version"] == "1.9.8", "Terraform version mismatch")
     lock = (work/".terraform.lock.hcl").read_bytes()

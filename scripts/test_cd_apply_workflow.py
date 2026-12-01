@@ -65,6 +65,8 @@ class ApplyTests(unittest.TestCase):
         targets=self.expected["targets"];commands=[];executions=[]
         def az(*args):
             commands.append(args)
+            if args[:2] == ("group", "exists"):
+                return True
             self.assertEqual(args[:2],("resource","list"))
             self.assertEqual(args[4:],("--subscription",targets["subscription_id"]))
             self.assertIn(args[3],(targets["resource_group"],targets["node_resource_group"]))
@@ -73,7 +75,7 @@ class ApplyTests(unittest.TestCase):
             app.consume(self.contract,self.store,self.expected,"fixture-review-1",self.work,
                         lambda *args:executions.append(args),lambda:NOW)
         self.assertEqual(len(executions),1)
-        self.assertEqual([args[3] for args in commands],[targets["resource_group"],targets["node_resource_group"]])
+        self.assertEqual([args[3] for args in commands if args[0] == "resource"],[targets["resource_group"],targets["node_resource_group"]])
         snapshot=self.store.get(self.store.plan_id)
         self.assertEqual(snapshot.state,"CONSUMED")
         self.assertEqual(decode(snapshot.metadata_raw)["resource_count"],2)

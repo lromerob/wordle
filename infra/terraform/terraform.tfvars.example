@@ -14,6 +14,7 @@ dns_prefix               = "wordle-academic"
 vnet_name                = "vnet-wordle-academic"
 subnet_name              = "snet-aks"
 identity_name            = "id-wordle-aks"
+identity_resource_group_name = "rg-wordle-state"
 node_pool_name           = "system"
 node_vm_size             = "Standard_D4s_v5"
 node_count               = 2
