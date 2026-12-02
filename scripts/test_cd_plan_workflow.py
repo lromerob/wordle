@@ -749,4 +749,87 @@ class StateIntegrityTests(unittest.TestCase):
         self.assertIn("STATE_STRUCTURE_INVALID",output.getvalue());self.assertNotIn("secret-token",output.getvalue())
         self.assertNotIn("11111111",output.getvalue())
 
+
+class PlanReviewTerraformTests(unittest.TestCase):
+    """Local builtin-provider integration; Azure fields projected at provider boundary."""
+    def test_real_show_json_deterministic_role_and_review(self):
+        import ast
+        import re
+        import shutil
+        binary = shutil.which("terraform")
+        if not binary:
+            self.skipTest("Terraform 1.9.8 required for local representative integration")
+        env = {k:v for k,v in os.environ.items() if not k.startswith(("ARM_","AZURE_","TF_"))}
+        env.update(CHECKPOINT_DISABLE="1", TF_IN_AUTOMATION="1", TF_INPUT="false")
+        values = {"subscription_id":"22222222-2222-4222-8222-222222222222",
+                  "resource_group_name":"rg-synthetic", "vnet_name":"vnet-synthetic",
+                  "subnet_name":"snet-synthetic", "cluster_name":"aks-synthetic"}
+        principal = "44444444-4444-4444-8444-444444444444"
+        source = (flow.ops.TF / "main.tf").read_text()
+        role = re.search(r'resource "azurerm_role_assignment" "aks_network" \{(.*?)\n\}', source, re.S).group(1)
+        # Read the actual production expressions; the test cannot pass on hardcoded good fixtures alone.
+        scope = re.search(r'scope\s*=\s*(.+)', role).group(1).strip()
+        definition = re.search(r'role_definition_id\s*=\s*(.+)', role)
+        with tempfile.TemporaryDirectory(prefix="wordle-plan-review-") as td:
+            root = Path(td)
+            (root/"base.tfstate").write_text(json.dumps({"version":4,"terraform_version":"1.9.8","serial":1,
+                "lineage":"11111111-1111-4111-8111-111111111111","resources":[],
+                "outputs":{"principal":{"value":principal,"type":"string"}}}))
+            resources = {"vnet":{"input":{"resource_group_name":"rg-synthetic"}},
+                "subnet":{"input":{"resource_group_name":"rg-synthetic"},"depends_on":["terraform_data.vnet"]},
+                "role":{"input":{"principal_id":"${data.terraform_remote_state.base.outputs.principal}"},"depends_on":["terraform_data.subnet"]},
+                "cluster":{"input":{"name":"aks-synthetic","resource_group_name":"rg-synthetic"},"depends_on":["terraform_data.role"]}}
+            config = {"terraform":{"required_version":"= 1.9.8"},
+                "variable":{k:{"type":"string","default":v} for k,v in values.items()},
+                "data":{"terraform_remote_state":{"base":{"backend":"local","config":{"path":str(root/"base.tfstate")}}}},
+                "resource":{"terraform_data":resources},"output":{"cluster_id":{"value":"${terraform_data.cluster.id}"}}}
+            def tf(*args):
+                result = subprocess.run([binary,*args], cwd=root, env=env, capture_output=True)
+                self.assertEqual(result.returncode,0,result.stderr.decode(errors="replace"))
+                return result.stdout
+            self.assertEqual(json.loads(tf("version","-json"))["terraform_version"],"1.9.8")
+            names={"vnet":"azurerm_virtual_network.wordle","subnet":"azurerm_subnet.aks",
+                   "role":"azurerm_role_assignment.aks_network","cluster":"azurerm_kubernetes_cluster.wordle"}
+            def render(old):
+                inputs=resources["role"]["input"]
+                inputs["scope"]="${terraform_data.subnet.id}" if old or not scope.startswith('"') else json.loads(scope)
+                inputs["role_definition_id"]="${terraform_data.subnet.id}" if old or not definition else json.loads(definition.group(1).strip())
+                (root/"main.tf.json").write_text(json.dumps(config))
+                tf("init","-backend=false","-input=false")
+                tf("plan","-input=false","-out=synthetic.tfplan")
+                real=json.loads(tf("show","-json","synthetic.tfplan"))
+                self.assertEqual(len(real["resource_changes"]),4)
+                projected=deepcopy(real)
+                for c in projected["resource_changes"]:
+                    self.assertEqual(c["change"]["actions"],["create"])
+                    c["address"]=names[c["name"]];c["type"]=c["address"].split('.')[0]
+                    c["change"]["after"]=c["change"]["after"]["input"]
+                    c["change"]["after_unknown"]=c["change"]["after_unknown"]["input"]
+                return projected
+            old=render(True)
+            with self.assertRaisesRegex(ValueError,"Wrong network role"):flow.ops.check_plan(old,"deploy",values,principal)
+            good=render(False)
+            assignment=next(c for c in good["resource_changes"] if c["type"]=="azurerm_role_assignment")
+            self.assertFalse(assignment["change"]["after_unknown"].get("scope",False))
+            self.assertFalse(assignment["change"]["after_unknown"].get("role_definition_id",False))
+            expected_scope="/subscriptions/"+values["subscription_id"]+"/resourceGroups/rg-synthetic/providers/Microsoft.Network/virtualNetworks/vnet-synthetic/subnets/snet-synthetic"
+            self.assertEqual(assignment["change"]["after"]["scope"],expected_scope)
+            flow.ops.check_plan(good,"deploy",values,principal)
+            # Execute every statement in the unchanged productive PLAN_REVIEW block.
+            tree=ast.parse((flow.ops.ROOT/"scripts/cd_plan_workflow.py").read_text())
+            fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="execute_plan")
+            block=next(n for n in fn.body if isinstance(n,ast.With) and any(isinstance(i.context_expr,ast.Call) and i.context_expr.args and isinstance(i.context_expr.args[0],ast.Constant) and i.context_expr.args[0].value=="PLAN_REVIEW" for i in n.items))
+            ns={"decode":decode,"ops":flow.ops,"values":values,"base":{"principalId":principal},"require":flow.require,"os":os,
+                "tf":lambda *args:json.dumps(good).encode()}
+            with patch.dict(os.environ,{"PLAN_OPERATION":"create"}):
+                exec(compile(ast.Module(body=block.body,type_ignores=[]),"<productive PLAN_REVIEW>","exec"),ns)
+            for field in ("scope","role_definition_id","principal_id"):
+                bad=deepcopy(good)
+                next(c for c in bad["resource_changes"] if c["type"]=="azurerm_role_assignment")["change"]["after"][field]="wrong"
+                with self.subTest(field=field),self.assertRaises(ValueError):flow.ops.check_plan(bad,"deploy",values,principal)
+            destroyed=deepcopy(good)
+            for c in destroyed["resource_changes"]:
+                c["change"]["actions"]=["delete"];c["change"]["before"]=c["change"]["after"];c["change"]["after"]=None
+            flow.ops.check_plan(destroyed,"destroy",values,principal)
+
 if __name__=="__main__": unittest.main(verbosity=2)

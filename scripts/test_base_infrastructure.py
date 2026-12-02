@@ -80,4 +80,20 @@ class BaseInfrastructureTests(unittest.TestCase):
                 with self.assertRaises(ValueError): ops.check_plan(plan,intent,self.values,self.principal)
                 plan["resource_changes"][0]["change"][key][field]=role[field]
 
+    def test_role_ids_and_dependency_chain_are_plan_known(self):
+        import re
+        source = (ops.TF / "main.tf").read_text()
+        role = re.search(r'resource "azurerm_role_assignment" "aks_network" \{(.*?)\n\}', source, re.S).group(1)
+        self.assertIn('scope', role)
+        self.assertIn('/subscriptions/${var.subscription_id}/resourceGroups/${var.resource_group_name}/providers/Microsoft.Network/virtualNetworks/${var.vnet_name}/subnets/${var.subnet_name}', role)
+        self.assertIn('/subscriptions/${var.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/4d97b98b-1d4f-4787-a291-c67834d212e7', role)
+        self.assertNotIn('role_definition_name', role)
+        self.assertRegex(role, r'depends_on\s*=\s*\[azurerm_subnet.aks\]')
+        self.assertRegex(source, r'virtual_network_name\s*=\s*azurerm_virtual_network.wordle.name')
+        self.assertRegex(source, r'depends_on\s*=\s*\[azurerm_role_assignment.aks_network\]')
+        managed = set(re.findall(r'resource "([^"\n]+)" "([^"\n]+)"', source))
+        self.assertEqual({a+"."+b for a,b in managed}, ops.ADDRESSES)
+        self.assertEqual(set(re.findall(r'data "([^"\n]+)" "([^"\n]+)"', source)),
+                         {("azurerm_resource_group","wordle"),("azurerm_user_assigned_identity","aks")})
+
 if __name__ == "__main__": unittest.main()

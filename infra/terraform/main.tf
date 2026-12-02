@@ -44,10 +44,13 @@ data "azurerm_user_assigned_identity" "aks" {
 
 # Grant only subnet networking permissions before creating the AKS control plane.
 resource "azurerm_role_assignment" "aks_network" {
-  scope                            = azurerm_subnet.aks.id
-  role_definition_name             = "Network Contributor"
+  scope                            = "/subscriptions/${var.subscription_id}/resourceGroups/${var.resource_group_name}/providers/Microsoft.Network/virtualNetworks/${var.vnet_name}/subnets/${var.subnet_name}"
+  role_definition_id               = "/subscriptions/${var.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/4d97b98b-1d4f-4787-a291-c67834d212e7"
   principal_id                     = data.azurerm_user_assigned_identity.aks.principal_id
   skip_service_principal_aad_check = true
+
+  # The deterministic scope no longer carries an implicit resource dependency.
+  depends_on = [azurerm_subnet.aks]
 }
 
 resource "azurerm_kubernetes_cluster" "wordle" {
