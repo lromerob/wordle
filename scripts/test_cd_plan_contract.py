@@ -26,7 +26,7 @@ def context():
                 "backend": {"type": "azurerm", "resource_group": "rg-wordle-state",
                             "account": "stwordletfgstate7c92d4", "container": "tfstate",
                             "key": "wordle/aks-demo.tfstate", "workspace": "default"},
-                "state": {"lineage": "11111111-1111-4111-8111-111111111111", "serial": 3, "sha256": "e" * 64}},
+                "state": {"source": "azure-blob-raw-v1", "lineage": "11111111-1111-4111-8111-111111111111", "serial": 3, "sha256": "e" * 64}},
             "targets": {"subscription_id": "22222222-2222-4222-8222-222222222222",
                         "tenant_id": "33333333-3333-4333-8333-333333333333", "resource_group": "rg-wordle-demo",
                         "node_resource_group": "rg-wordle-demo-nodes", "cluster": "aks-wordle-demo"}}
@@ -106,6 +106,14 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.snapshot.manifest_sha256, digest(canonical(self.manifest)))
         self.assertEqual(self.snapshot.state, "PENDING_APPROVAL")
         self.assertEqual(self.snapshot.manifest()["terraform"]["provider"]["version"], "4.50.0")
+
+    def test_historical_pull_hash_and_unknown_source_rejected(self):
+        from cd_plan_contract import validate_manifest
+        for source in (None,"terraform-state-pull","azure-blob-raw-v2"):
+            value=deepcopy(self.manifest)
+            if source is None:value["terraform"]["state"].pop("source")
+            else:value["terraform"]["state"]["source"]=source
+            with self.subTest(source=source),self.assertRaises(ContractError):validate_manifest(value)
 
     def test_round_trip_independent_store_instance(self):
         got = SqliteArtifactStore(self.path).get(self.id)

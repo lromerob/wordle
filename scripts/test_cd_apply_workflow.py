@@ -53,6 +53,19 @@ class ApplyTests(unittest.TestCase):
         with patch.object(app.ops,"fingerprint",return_value=self.expected["terraform"]["configuration_sha256"]),patch.object(app.ops,"inventory",return_value=["synthetic-private-resource"]),patch.object(app,"summary"):
             return app.consume(self.contract,self.store,expected or self.expected,"fixture-review-1",self.work,execute or (lambda *a:None),clock)
 
+    def test_historical_manifest_without_blob_source_rejected_before_consumption(self):
+        value=deepcopy(self.m);value["terraform"]["state"].pop("source")
+        raw=canonical(value);prefix="plans/"+self.m["plan_id"]+"/"
+        name=prefix+"manifest.json";_,etag=self.http.objects[name];self.http.objects[name]=(raw,etag)
+        complete_name=prefix+"complete.json";data,complete_etag=self.http.objects[complete_name];complete=decode(data)
+        complete["objects"]["manifest.json"].update(sha256=digest(raw),size=len(raw))
+        self.http.objects[complete_name]=(canonical(complete),complete_etag)
+        self.store.manifest_sha=digest(raw);self.store.loaded=None;calls=[]
+        with self.assertRaises(ContractError):self.consume(lambda *a:calls.append(a))
+        self.assertFalse(calls)
+        # Read failure occurs before approval/CAS or any executable Terraform bytes.
+        self.assertFalse((self.work/"approved.tfplan").exists())
+
     def test_saved_binary_only_success(self):
         calls=[]
         def execute(args,work,remaining):

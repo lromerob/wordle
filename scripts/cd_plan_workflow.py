@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 
 import azure_supervised as ops
-from cd_plan_contract import ContractError, build_manifest, canonical, decode, digest, identifier, keys, matching, require
+from cd_plan_contract import ContractError, STATE_SOURCE, build_manifest, canonical, decode, digest, identifier, keys, matching, require
 from cd_github_adapter import GitHubReadAdapter
 from release_gate import ci_evidence
 from storage_connectivity_test import NoRedirect, outward_ip, confirmation_matches, summary
@@ -258,11 +258,42 @@ def state_fingerprint(raw):
             "sha256": digest(raw), "semantic_sha256": semantic}
 
 
+def persisted_state(work, workspace):
+    """One authenticated GET: validate and hash the same original persisted bytes."""
+    require(workspace == "default", "Unexpected state workspace")
+    metadata = decode((work / ".terraform/terraform.tfstate").read_bytes())["backend"]
+    require(metadata.get("type") == "azurerm" and
+            all(metadata.get("config", {}).get(k) == v for k, v in BACKEND.items()),
+            "Initialized backend differs from the approved state target")
+    token = ops.az("account", "get-access-token", "--resource", "https://storage.azure.com/")["accessToken"]
+    require(isinstance(token, str) and bool(token), "Storage identity unavailable")
+    url = f"https://{ACCOUNT}.blob.core.windows.net/{BACKEND['container_name']}/{BACKEND['key']}"
+    headers = {"Authorization": "Bearer " + token, "x-ms-version": "2023-11-03",
+               "x-ms-date": now().strftime("%a, %d %b %Y %H:%M:%S GMT")}
+    maximum = 64 * 1024 * 1024
+    with urllib.request.build_opener(NoRedirect()).open(urllib.request.Request(url, headers=headers), timeout=60) as response:
+        require(response.status == 200 and response.geturl() == url and not response.headers.get("Content-Range"),
+                "Unexpected state response identity or range")
+        length = response.headers.get("Content-Length", "")
+        require(re.fullmatch(r"[0-9]+", length) is not None and 0 < int(length) <= maximum,
+                "Invalid or oversized state response")
+        etag = response.headers.get("ETag")
+        require(isinstance(etag, str) and bool(etag.strip()), "State snapshot metadata unavailable")
+        raw = response.read(maximum + 1)
+        require(len(raw) == int(length), "Incomplete or inconsistent state response")
+    # No canonicalization before hashing: these are exactly the validated GET bytes.
+    return dict(state_fingerprint(raw), source=STATE_SOURCE, etag=etag, size=len(raw))
+
+
 def compare_state(before, after):
+    persisted = "source" in before or "source" in after
+    if persisted and (before.get("source") != STATE_SOURCE or after.get("source") != STATE_SOURCE):
+        raise StateIntegrityError("STATE_SOURCE_MISMATCH")
+    content_key = "sha256" if persisted else "semantic_sha256"
     for key, code in (("lineage", "STATE_LINEAGE_CHANGED"), ("serial", "STATE_SERIAL_CHANGED"),
-                      ("semantic_sha256", "STATE_CONTENT_CHANGED")):
+                      (content_key, "STATE_CONTENT_CHANGED")):
         if before[key] != after[key]: raise StateIntegrityError(code)
-    if before["sha256"] != after["sha256"]:
+    if not persisted and before["sha256"] != after["sha256"]:
         print("[STATE-INTEGRITY] REPRESENTATION_ONLY semantic equality verified", flush=True)
 
 
@@ -328,9 +359,10 @@ def execute_plan():
     with diagnostic("LOCK_VERIFY", "python"):
         require((work / ".terraform.lock.hcl").read_bytes() == lock, "Provider lock changed")
     with diagnostic("WORKSPACE", "terraform"):
-        require(tf("workspace", "show").strip() == b"default", "Unexpected backend workspace")
+        workspace = tf("workspace", "show").strip().decode("ascii")
+        require(workspace == "default", "Unexpected backend workspace")
     with diagnostic("STATE_BEFORE", "terraform"):
-        before = state_fingerprint(tf("state", "pull"))
+        before = persisted_state(work, workspace)
     with diagnostic("OUTPUT_GUARD", "python"):
         require(not (work / "approved.tfplan").exists(), "Refusing plan overwrite")
     with diagnostic("VALIDATE", "terraform"):
@@ -339,7 +371,7 @@ def execute_plan():
         tf("plan", *(["-destroy"] if os.environ["PLAN_OPERATION"] == "destroy" else []),
            "-input=false", "-lock-timeout=60s", "-var-file=variables.tfvars.json", "-out=approved.tfplan")
     with diagnostic("STATE_AFTER", "terraform"):
-        compare_state(before, state_fingerprint(tf("state", "pull")))
+        compare_state(before, persisted_state(work, workspace))
     with diagnostic("PLAN_REVIEW", "terraform"):
         rendered = decode(tf("show", "-json", "approved.tfplan"))
         ops.check_plan(rendered, "destroy" if os.environ["PLAN_OPERATION"] == "destroy" else "deploy",
@@ -359,7 +391,7 @@ def execute_plan():
                 "lock_sha256": digest(lock), "configuration_sha256": ops.fingerprint(work),
                 "variables_sha256": digest((work / "variables.tfvars.json").read_bytes()),
                 "backend": {"type": "azurerm", "resource_group": GROUP, "account": ACCOUNT, "container": "tfstate",
-                            "key": BACKEND["key"], "workspace": "default"}, "state": {k: before[k] for k in ("lineage", "serial", "sha256")}},
+                            "key": BACKEND["key"], "workspace": "default"}, "state": {k: before[k] for k in ("source", "lineage", "serial", "sha256")}},
             "targets": {"subscription_id": values["subscription_id"], "tenant_id": values["tenant_id"],
                         "resource_group": values["resource_group_name"], "node_resource_group": values["node_resource_group_name"],
                         "cluster": values["cluster_name"]}}

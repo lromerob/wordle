@@ -37,6 +37,22 @@ class Response:
     def read(self, size): return self.raw[:size]
 
 
+class StateResponse:
+    def __init__(self, raw, *, status=200, headers=None, url=None):
+        self.raw=raw;self.status=status
+        self.headers={"Content-Length":str(len(raw)),"ETag":'"0xABCD"'} if headers is None else headers
+        self.url=url or f"https://{flow.ACCOUNT}.blob.core.windows.net/{flow.BACKEND['container_name']}/{flow.BACKEND['key']}"
+    def __enter__(self):return self
+    def __exit__(self,*args):pass
+    def geturl(self):return self.url
+    def read(self, size):return self.raw[:size]
+
+
+def initialized_backend(work):
+    p=work/".terraform";p.mkdir(exist_ok=True)
+    (p/"terraform.tfstate").write_bytes(canonical({"backend":{"type":"azurerm","config":flow.BACKEND}}))
+
+
 class PlanTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="wordle-plan-workflow-"); self.addCleanup(self.tmp.cleanup)
@@ -206,6 +222,7 @@ class PlanTests(unittest.TestCase):
                 state_calls.append(True)
                 if representation_only and len(state_calls)>1: return json.dumps(decode(raw_state),indent=2).encode()
                 return raw_state if len(state_calls)==1 or not changed_state else canonical(dict(decode(raw_state),serial=2))
+            if args[1]=="init": initialized_backend(tfwork)
             if args[1]=="plan": (tfwork/"approved.tfplan").write_bytes(PLAN)
             if args[1:]==["show","-json","approved.tfplan"]: return b'{"resource_changes":[]}'
             if args[1:]==["show","-no-color","approved.tfplan"]: return b"synthetic private review"
@@ -220,10 +237,119 @@ class PlanTests(unittest.TestCase):
             if args[:2] == ("group", "exists"): return False
             if args[:2] == ("resource", "list"): return []
             return {"accessToken":"synthetic-token"}
+        reads=[]
+        def state_get(request,timeout):
+            self.assertEqual(request.get_method(),"GET")
+            self.assertEqual(request.full_url,StateResponse(raw_state).url)
+            self.assertEqual(request.get_header("Authorization"),"Bearer synthetic-token")
+            reads.append(True)
+            raw=raw_state if len(reads)==1 or not changed_state else canonical(dict(decode(raw_state),serial=2))
+            return StateResponse(raw,headers={"Content-Length":str(len(raw)),"ETag":'"0x'+str(len(reads))+'"'})
         j={"opening_verified":True,"baseline":self.baseline,"ip":"1.1.1.1", "inputs_sha256":digest(canonical(self.values))}
-        with patch.object(flow,"workdir",return_value=self.work),patch.object(flow,"journal_for_run",return_value=j),             patch.object(flow,"account",return_value={}),patch.object(flow,"boundary",return_value=flow.opened(self.baseline,"1.1.1.1")),             patch.object(flow,"outward_ip",return_value="1.1.1.1"),patch.object(flow.ops,"run",side_effect=command),             patch.object(flow.ops,"az",side_effect=az),patch.object(flow,"PlanBlobStore",return_value=store),patch.object(flow,"summary"):
+        with patch.object(flow,"workdir",return_value=self.work),patch.object(flow,"journal_for_run",return_value=j),             patch.object(flow,"account",return_value={}),patch.object(flow,"boundary",return_value=flow.opened(self.baseline,"1.1.1.1")),             patch.object(flow,"outward_ip",return_value="1.1.1.1"),patch.object(flow.ops,"run",side_effect=command),             patch.object(flow.ops,"az",side_effect=az),patch.object(flow,"PlanBlobStore",return_value=store),patch.object(flow.urllib.request,"build_opener") as opener,patch.object(flow,"summary"):
+            opener.return_value.open.side_effect=state_get
             flow.execute_plan()
+        self.assertFalse(any(c[1:]==["state","pull"] for c in commands))
         return commands,store
+
+    def blob(self, **updates):
+        value={"version":4,"lineage":"11111111-1111-4111-8111-111111111111","serial":1,"resources":[],"outputs":{},"check_results":[{"config_addr":"var.a"},{"config_addr":"var.b"}]}
+        value.update(updates);return canonical(value)
+
+    def snapshot(self, raw, **response):
+        initialized_backend(self.work)
+        with patch.object(flow.ops,"az",return_value={"accessToken":"synthetic-token"}),patch.object(flow.urllib.request,"build_opener") as opener:
+            opener.return_value.open.return_value=StateResponse(raw,**response)
+            result=flow.persisted_state(self.work,"default")
+            request=opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_method(),"GET");self.assertNotIn("?",request.full_url)
+            return result
+
+    def test_persisted_bytes_are_hashed_without_json_reserialization(self):
+        raw=json.dumps(decode(self.blob()),indent=3).encode()
+        a=self.snapshot(raw);b=self.snapshot(raw,headers={"Content-Length":str(len(raw)),"ETag":'"changed-operational-etag"'})
+        self.assertEqual(a["sha256"],digest(raw));self.assertEqual(a["source"],flow.STATE_SOURCE)
+        flow.compare_state(a,b)  # ETag is operational metadata, not content identity.
+        reordered=decode(raw);reordered["check_results"].reverse()
+        with self.assertRaises(flow.StateIntegrityError):
+            flow.compare_state(flow.state_fingerprint(raw),flow.state_fingerprint(canonical(reordered)))
+        flow.compare_state(a,b)  # Persisted bytes unchanged despite possible pull permutations.
+
+    def test_any_real_persisted_byte_change_is_rejected(self):
+        raw=self.blob();a=self.snapshot(raw)
+        for changed in [json.dumps(decode(raw),indent=2).encode(),self.blob(outputs={"synthetic":{"value":2}})]:
+            with self.subTest(changed_hash=digest(changed)),self.assertRaises(flow.StateIntegrityError) as caught:
+                flow.compare_state(a,self.snapshot(changed))
+            self.assertEqual(caught.exception.code,"STATE_CONTENT_CHANGED")
+
+    def test_persisted_lineage_serial_and_invalid_content(self):
+        a=self.snapshot(self.blob())
+        for updates,code in [({"lineage":"22222222-2222-4222-8222-222222222222"},"STATE_LINEAGE_CHANGED"),({"serial":2},"STATE_SERIAL_CHANGED")]:
+            with self.subTest(code=code),self.assertRaises(flow.StateIntegrityError) as caught:flow.compare_state(a,self.snapshot(self.blob(**updates)))
+            self.assertEqual(caught.exception.code,code)
+        for raw in [b"{",b"null",b'{"version":4,"version":4}',self.blob(lineage="bad"),self.blob(serial=-1),self.blob(serial=True),self.blob(resources={})]:
+            with self.subTest(raw_hash=digest(raw)),self.assertRaises(flow.StateIntegrityError):self.snapshot(raw)
+
+    def test_persisted_read_errors_are_fail_closed(self):
+        initialized_backend(self.work)
+        for error in [urllib.error.HTTPError("https://example.invalid",code,"synthetic",{},None) for code in (403,404,412,500)]+[TimeoutError(),urllib.error.URLError("synthetic")]:
+            with patch.object(flow.ops,"az",return_value={"accessToken":"synthetic-token"}),patch.object(flow.urllib.request,"build_opener") as opener:
+                opener.return_value.open.side_effect=error
+                with self.subTest(error=type(error).__name__),self.assertRaises((urllib.error.HTTPError,TimeoutError,urllib.error.URLError)):flow.persisted_state(self.work,"default")
+
+    def test_incomplete_or_inconsistent_blob_is_rejected(self):
+        raw=self.blob()
+        cases=[{"status":206},{"url":"https://wrong.invalid/tfstate"},{"headers":{"ETag":"etag"}},
+               {"headers":{"Content-Length":str(len(raw)+1),"ETag":"etag"}},
+               {"headers":{"Content-Length":str(64*1024*1024+1),"ETag":"etag"}},
+               {"headers":{"Content-Length":str(len(raw)),"ETag":""}},
+               {"headers":{"Content-Length":str(len(raw)),"ETag":"etag","Content-Range":"bytes 0-5/100"}}]
+        for case in cases:
+            with self.subTest(case=case),self.assertRaises(ContractError):self.snapshot(raw,**case)
+
+    def test_wrong_backend_or_workspace_never_contacts_storage(self):
+        initialized_backend(self.work);p=self.work/".terraform/terraform.tfstate";original=p.read_bytes()
+        for field in ["storage_account_name","container_name","key","resource_group_name","use_azuread_auth"]:
+            value=decode(original);value["backend"]["config"][field]="wrong";p.write_bytes(canonical(value))
+            with patch.object(flow.ops,"az") as az,self.assertRaises(ContractError):flow.persisted_state(self.work,"default")
+            az.assert_not_called()
+        p.write_bytes(original)
+        with patch.object(flow.ops,"az") as az,self.assertRaises(ContractError):flow.persisted_state(self.work,"other")
+        az.assert_not_called()
+
+    def test_producer_consumer_share_real_persisted_snapshot_create_destroy(self):
+        import cd_apply_workflow as consumer
+        for operation in ("create","destroy"):
+            # Existing fixture creates a unique workspace each invocation.
+            if operation=="destroy":
+                self.work=self.work/"destroy";self.work.mkdir()
+            os.environ["PLAN_OPERATION"]=operation
+            commands,publisher=self.planned_execution()
+            m=decode(publisher.objects["manifest.json"])
+            def request(method,name,data=None,headers=None):
+                self.assertEqual(method,"GET")
+                if headers:self.assertEqual(headers["If-Match"],'"test-etag"')
+                return publisher.objects[name.rsplit('/',1)[1]],'"test-etag"'
+            store=consumer.BlobStore("synthetic",m["plan_id"],digest(publisher.objects["manifest.json"]),"f"*64,request)
+            def az(*args):
+                if args[:2]==("group","show"):return {"id":"/subscriptions/"+self.values["subscription_id"]+"/resourceGroups/"+self.values["resource_group_name"],"location":"swedencentral"}
+                if args[:2]==("identity","show"):return {"id":"/subscriptions/"+self.values["subscription_id"]+"/resourceGroups/rg-wordle-state/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-wordle-aks","location":"swedencentral","tenantId":self.values["tenant_id"],"principalId":"11111111-1111-4111-8111-111111111111"}
+                self.assertEqual(args[:2],("account","get-access-token"));return {"accessToken":"synthetic"}
+            def command(args,cwd=None):
+                self.assertNotEqual(args[1:],["state","pull"])
+                if args[1]=="version":return b'{"terraform_version":"1.9.8"}'
+                if args[1]=="workspace":return b'default'
+                return b''
+            persisted=canonical({"version":4,"resources":[],"lineage":"11111111-1111-4111-8111-111111111111","serial":1})
+            with patch.object(flow.ops,"az",side_effect=az),patch.object(flow.ops,"run",side_effect=command),patch.object(flow.urllib.request,"build_opener") as opener:
+                opener.return_value.open.return_value=StateResponse(persisted)
+                expected=consumer.runtime(store,self.work/"terraform",self.values)
+            self.assertEqual(expected["terraform"]["state"],m["terraform"]["state"])
+            self.assertEqual(expected["terraform"]["state"]["sha256"],digest(persisted))
+            changed=canonical(dict(decode(persisted),outputs={"synthetic":{"value":1}}))
+            with patch.object(flow.ops,"az",side_effect=az),patch.object(flow.ops,"run",side_effect=command),patch.object(flow.urllib.request,"build_opener") as opener:
+                opener.return_value.open.return_value=StateResponse(changed)
+                with self.assertRaises(ContractError):consumer.runtime(store,self.work/"terraform",self.values)
 
     def test_destroy_plan_uses_saved_binary_and_distinct_manifest(self):
         os.environ["PLAN_OPERATION"] = "destroy"
@@ -255,9 +381,10 @@ class PlanTests(unittest.TestCase):
     def test_mocked_representation_change_preserves_manifest_contract(self):
         with patch("sys.stdout",new_callable=io.StringIO) as output:
             commands,store=self.planned_execution(representation_only=True)
-        self.assertIn("REPRESENTATION_ONLY",output.getvalue())
+        self.assertNotIn("REPRESENTATION_ONLY",output.getvalue())
         manifest=decode(store.objects["manifest.json"])
-        self.assertEqual(set(manifest["terraform"]["state"]),{"lineage","serial","sha256"})
+        self.assertEqual(set(manifest["terraform"]["state"]),{"source","lineage","serial","sha256"})
+        self.assertEqual(manifest["terraform"]["state"]["source"],flow.STATE_SOURCE)
         self.assertEqual(manifest["plan"]["sha256"],digest(PLAN))
 
     def test_mocked_state_changed_rejected(self):

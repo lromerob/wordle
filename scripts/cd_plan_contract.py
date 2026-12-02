@@ -13,6 +13,7 @@ import uuid
 REPOSITORY = "lromerob/wordle"
 WORKFLOW = ".github/workflows/azure-demo.yml"
 PRODUCER_WORKFLOWS = {WORKFLOW, ".github/workflows/azure-plan.yml"}
+STATE_SOURCE = "azure-blob-raw-v1"
 MAX_PLAN = 64 * 1024 * 1024
 TRANSITIONS = {
     "CREATED": {"STORED", "EXPIRED", "REJECTED"},
@@ -128,7 +129,8 @@ def validate_manifest(m):
     matching(r"wordle/[a-zA-Z0-9_./-]+\.tfstate", t["backend"]["key"])
     require(".." not in t["backend"]["key"].split("/"), "Invalid backend key")
     if t["state"] is not None:
-        keys(t["state"], {"lineage", "serial", "sha256"})
+        keys(t["state"], {"source", "lineage", "serial", "sha256"})
+        require(t["state"]["source"] == STATE_SOURCE, "Unsupported state fingerprint source")
         identifier(t["state"]["lineage"])
         require(type(t["state"]["serial"]) is int and t["state"]["serial"] >= 0, "Invalid state serial")
         sha256(t["state"]["sha256"])

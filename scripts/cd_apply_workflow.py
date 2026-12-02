@@ -180,9 +180,9 @@ def runtime(store, work, values):
     lock = (work/".terraform.lock.hcl").read_bytes()
     tf("init","-input=false","-reconfigure","-lockfile=readonly","-backend-config=backend.hcl")
     require((work/".terraform.lock.hcl").read_bytes()==lock and tf("workspace","show").strip()==b"default", "Lock/workspace mismatch")
-    current = flow.state_fingerprint(tf("state","pull"))
+    current = flow.persisted_state(work, "default")
     expected = {"operation":os.environ["PLAN_OPERATION"],"repository":"lromerob/wordle","commit_sha":os.environ["GITHUB_SHA"],"environment":"wordle-azure-demo",
-       "terraform":{"version":"1.9.8","provider":{"source":"hashicorp/azurerm","version":"4.50.0"},"lock_sha256":digest(lock),"configuration_sha256":ops.fingerprint(work),"variables_sha256":digest((work/"variables.tfvars.json").read_bytes()),"backend":{"type":"azurerm","resource_group":flow.GROUP,"account":flow.ACCOUNT,"container":"tfstate","key":flow.BACKEND["key"],"workspace":"default"},"state":{k:current[k] for k in ("lineage","serial","sha256")}},
+       "terraform":{"version":"1.9.8","provider":{"source":"hashicorp/azurerm","version":"4.50.0"},"lock_sha256":digest(lock),"configuration_sha256":ops.fingerprint(work),"variables_sha256":digest((work/"variables.tfvars.json").read_bytes()),"backend":{"type":"azurerm","resource_group":flow.GROUP,"account":flow.ACCOUNT,"container":"tfstate","key":flow.BACKEND["key"],"workspace":"default"},"state":{k:current[k] for k in ("source","lineage","serial","sha256")}},
        "targets":{"subscription_id":values["subscription_id"],"tenant_id":values["tenant_id"],"resource_group":values["resource_group_name"],"node_resource_group":values["node_resource_group_name"],"cluster":values["cluster_name"]}}
     require({k:m[k] for k in CONTEXT_KEYS}==expected, "Current runtime differs from approved context")
     return expected
