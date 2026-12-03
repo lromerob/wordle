@@ -63,6 +63,15 @@ jobs:
                   if result.testsRun != expected_count or result.skipped or not result.wasSuccessful():
                       raise SystemExit(1)
           PY
+      - name: Test acceptance inventory and failure diagnostics offline
+        env:
+          PYTHONPATH: scripts
+        run: >-
+          python -B -m unittest -v
+          test_acceptance_diagnostics
+          test_cd_deploy_workflow.HostedTests.test_deploy_orchestrates_existing_acceptance_and_closes_on_failure
+          test_cd_deploy_workflow.HostedTests.test_failure_result_survives_session_cleanup_failure
+
       - name: Test optional telemetry adapter offline
         run: python -B k8s/observability/test_telemetry.py
 

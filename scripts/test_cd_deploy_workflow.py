@@ -162,6 +162,37 @@ class HostedTests(unittest.TestCase):
         self.assertFalse(any("--admin" in c.args[0] for c in cmd.call_args_list))
         self.assertFalse(any("terraform" in c.args[0] for c in cmd.call_args_list))
 
+    def test_failure_result_survives_session_cleanup_failure(self):
+        j=self.prepared();j["opening_verified"]=True;(d.workdir()/"api.json").write_bytes(canonical(j))
+        cinfo=deepcopy(self.c);cinfo["apiServerAccessProfile"]=d.opened(j["baseline"],j["ip"])
+        cluster=MagicMock();cluster.prefix=["kubectl","--kubeconfig","synthetic"]
+        def call(*args):
+            if args[:2]==("auth","whoami"): return canonical({"status":{"userInfo":{"username":self.env["DEPLOY_PRINCIPAL_ID"]}}})
+            if args[:2]==("get","nodes"):return canonical({"items":[{"status":{"conditions":[{"type":"Ready","status":"True"}]}}]})
+            if args[:2]==("get","namespace"):
+                return canonical({"metadata":{"labels":{"wordle.environment":"private-postgres-demo" if args[2]=="wordle-demo" else "private-observability-demo"}}})
+            return canonical({"items":[]})
+        cluster.call.side_effect=call;session=MagicMock()
+        original=PermissionError("PRIVATE-DO-NOT-EXPORT")
+        def exercise():
+            evidence=d.workdir()/"evidence";evidence.mkdir()
+            (evidence/"result.json").write_bytes(canonical({"result":"FAIL","error":{"stage":"pod_inventory","operation":"list_demo_namespace_pods","category":"PermissionError"},"observability":{"firing_delivered":True},"cleanup":{"port_forwards_closed":True}}))
+            raise original
+        session.exercise.side_effect=exercise;session.close.side_effect=OSError("PRIVATE-DO-NOT-EXPORT")
+        def command(args,**kw):
+            if args[:3]==["az","aks","get-credentials"]:(d.workdir()/"aks.kubeconfig").write_text("synthetic")
+            return subprocess.CompletedProcess(args,0,b"",b"")
+        with patch.object(d,"cluster",return_value=cinfo),patch.object(d,"outward_ip",return_value=j["ip"]),patch.object(d,"release",return_value=(self.root,b"{}",{})),patch.object(d.app,"command",side_effect=command),patch.object(d.app,"Cluster",return_value=cluster),patch.object(d.app,"Session",return_value=session),patch.object(d,"configure"),patch("validation.prepare"),patch.object(d,"close_instructions") as close,self.assertRaises(PermissionError) as caught:
+            d.deploy()
+        self.assertIs(caught.exception,original);close.assert_called_once()
+        report=json.loads((d.workdir()/"evidence/result.json").read_bytes())
+        self.assertEqual(report["result"],"FAIL");self.assertEqual(report["error"]["stage"],"pod_inventory")
+        self.assertTrue(report["observability"]["firing_delivered"])
+        self.assertEqual(report["cleanup"]["errors"][0]["operation"],"close_session")
+        self.assertFalse(report["cleanup"]["close_session"])
+        self.assertTrue(report["cleanup"]["request_api_closure"])
+        self.assertNotIn("PRIVATE-DO-NOT-EXPORT",json.dumps(report))
+
     def test_prepared_observability_namespace_checked_before_secret(self):
         from validation import prepare
         bad=subprocess.CompletedProcess([],0,b'{"metadata":{"labels":{}}}',b'')

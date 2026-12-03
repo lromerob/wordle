@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import sys
 import subprocess
 import time
 import urllib.error
@@ -42,9 +43,26 @@ def wait_stack(command, prefix):
     print("PASS: observability stack Ready", flush=True)
 
 
+def demo_pods(command, prefix):
+    """The acceptance inventory has the same namespace scope as the deployer."""
+    return [pod for namespace in ("wordle-demo", OBS)
+            for pod in json.loads(command([*prefix, "-n", namespace, "get", "pods", "-o", "json"]).stdout)["items"]]
+
+
 def validate(command, prefix, query, database_hash, game_id, password, evidence, record, *, disk_reader=None, capture=None):
     forwards = []
     results = {}
+    stage, operation = "signals", "metrics_logs_traces_dashboard"
+    failure = None
+    cleanup_errors = []
+    select_restored = None
+    partial = {}
+    def enter(name, action):
+        nonlocal stage, operation
+        stage, operation = name, action
+        record("acceptance_stage", stage=stage, operation=operation, status="START")
+    def diagnostic(error):
+        return {"stage": stage, "operation": operation, "category": type(error).__name__}
     def kube(*args):
         return command([*prefix, "-n", OBS, *args])
     def forward(service, port, namespace=OBS, deployment=False):
@@ -122,6 +140,7 @@ def validate(command, prefix, query, database_hash, game_id, password, evidence,
         code,logpanel=get(graf,"/api/datasources/proxy/uid/loki/loki/api/v1/query_range?"+urllib.parse.urlencode({"query":'{service_name="wordle-frontend"}',"limit":5,"since":"15m"}),auth=True)
         assert code==200 and logpanel["data"]["result"]
         results["grafana"]={"dashboard":"wordle-demo","panels":8,"datasources":["prometheus","loki","tempo"],"queries_with_data":True}
+        partial["signals_verified"] = True
         record("signals_verified", trace_id=trace_id, targets_up=len(health), dashboard_panels=8)
         if capture:
             capture("signals", ports={"grafana":graf,"prometheus":prom,"loki":loki,"tempo":tempo,"notifications":sink,"alertmanager":am}, trace_id=trace_id)
@@ -133,6 +152,7 @@ def validate(command, prefix, query, database_hash, game_id, password, evidence,
         prior=get(sink,"/events")[1]; boundary=time.time()
         before=database_hash()
         denied=False
+        fault_error=None
         try:
             query("REVOKE SELECT ON public.partidas FROM wordle_app;");denied=True
             code,error=get(backend,"/game/intento",data={"partida_id":game_id,"usuario_id":"fin0809-synthetic","palabra":"CASAS"})
@@ -146,20 +166,43 @@ def validate(command, prefix, query, database_hash, game_id, password, evidence,
                 return events if {"WordleUnavailable","WordleCriticalLog"}<={x["alertname"] for x in events} else None
             firing=eventually(firings,"both alert classes delivered",timeout=100)
             results.update(error_trace_id=error_trace,error_http_status=500,firing_notifications=firing)
+            partial["firing_delivered"] = True
             record("notifications_firing_delivered", names=[x["alertname"] for x in firing])
+        except BaseException as error:
+            fault_error = error
+            failure = diagnostic(error)
+            raise
         finally:
-            if denied:query("GRANT SELECT ON public.partidas TO wordle_app;")
+            if denied:
+                enter("restore_select", "grant_select")
+                try:
+                    query("GRANT SELECT ON public.partidas TO wordle_app;")
+                    select_restored = True
+                    record("acceptance_stage", stage=stage, operation=operation, status="PASS")
+                except BaseException as error:
+                    select_restored = False
+                    cleanup_errors.append(diagnostic(error))
+                    if fault_error is None:
+                        raise
         def resolutions():
             events=[x for x in get(sink,"/events")[1] if x["time"]>=boundary and x["status"]=="resolved"]
             return events if all(any(x["alertname"]==f["alertname"] and x["startsAt"]==f["startsAt"] for x in events) for f in firing) else None
+        enter("resolved_notifications", "wait_resolved_delivery")
         resolved=eventually(resolutions,"both alert classes resolved and delivered",timeout=120)
+        partial["resolved_delivered"] = True
+        enter("availability_recovery", "query_backend_up")
         eventually(lambda:all(float(r["value"][1])==1 for r in prom_query('up{job="wordle"}')),"availability recovered")
+        enter("http_sql_recovery", "get_synthetic_game")
         code,game=get(backend,"/game/"+game_id);assert code==200 and game["partida"]["estado"]=="ganada"
+        enter("database_integrity", "compare_database_hash")
         assert database_hash()==before
+        partial["database_unchanged"] = True
         results.update(resolved_notifications=resolved,database_unchanged=True,
             memory_working_set=prom_query('sum(container_memory_working_set_bytes{namespace=~"wordle-demo|wordle-observability",container!="",container!="POD"})'),
             cpu_cores=prom_query('sum(rate(container_cpu_usage_seconds_total{namespace=~"wordle-demo|wordle-observability",container!="",container!="POD"}[1m]))'))
-        pods=json.loads(command([*prefix,"get","pods","-A","-o","json"]).stdout)["items"]
+        enter("pod_inventory", "list_demo_namespace_pods")
+        pods=demo_pods(command, prefix)
+        enter("resource_checks", "check_oom_and_capacity")
         assert not any(c.get("lastState",{}).get("terminated",{}).get("reason")=="OOMKilled" for p in pods for c in p["status"].get("containerStatuses",[]))
         results["resources"]=[{"namespace":p["metadata"]["namespace"],"pod":p["metadata"]["name"],"containers":[{"name":c["name"],**c.get("resources",{})} for c in p["spec"]["containers"]]} for p in pods]
         nodes=json.loads(command([*prefix,"get","nodes","-o","json"]).stdout)["items"]
@@ -170,15 +213,45 @@ def validate(command, prefix, query, database_hash, game_id, password, evidence,
             ["docker","exec",node_name,"df","-B1","/var/lib/containerd"]).stdout.decode().strip()
         results["database_size_bytes"]=int(query("SELECT pg_database_size(current_database());"))
         results["no_oom_observed"]=True
+        partial["resource_checks_pass"] = True
         record("observability_integrated_pass", alerts_resolved=True, database_unchanged=True, no_oom=True)
         return results
+    except BaseException as error:
+        if failure is None:
+            failure = diagnostic(error)
+        record("acceptance_failed", **failure)
+        raise
     finally:
-        (Path(evidence)/"observability.json").write_text(json.dumps(results,indent=2)+"\n",encoding="utf-8")
-        for p in forwards:
-            if p.poll() is None:
-                p.terminate()
-                try:p.wait(timeout=8)
-                except subprocess.TimeoutExpired:p.kill();p.wait(timeout=5)
+        original = sys.exc_info()[1]
+        cleanup_failure = None
+        for process in forwards:
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    try: process.wait(timeout=8)
+                    except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=5)
+            except BaseException as error:
+                cleanup_failure = cleanup_failure or error
+                cleanup_errors.append({"stage": "cleanup", "operation": "close_observability_forward", "category": type(error).__name__})
+        report = {"result": "FAIL" if failure or cleanup_errors else "PASS",
+                  "scope": "observability acceptance", "observability": partial,
+                  "cleanup": {"select_restored": select_restored,
+                              "port_forwards_closed": cleanup_failure is None, "errors": cleanup_errors}}
+        if failure: report["error"] = failure
+        elif cleanup_errors: report["error"] = cleanup_errors[0]
+        # Raw telemetry stays private; only the bounded projection goes into result.json.
+        try:
+            (Path(evidence)/"observability.json").write_text(json.dumps(results,indent=2)+"\n",encoding="utf-8")
+        except BaseException as error:
+            cleanup_failure = cleanup_failure or error
+            report["cleanup"]["errors"].append({"stage": "cleanup", "operation": "write_private_observability", "category": type(error).__name__})
+            report["result"] = "FAIL"
+        try:
+            (Path(evidence)/"result.json").write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
+        except BaseException:
+            if original is None: raise
+        if original is None and cleanup_failure is not None:
+            raise cleanup_failure
 
 
 def ship_event(port, item):

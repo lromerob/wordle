@@ -174,18 +174,56 @@ def deploy():
         require(obj["metadata"].get("labels",{}).get("wordle.environment")==expected,"Wrong administrative namespace")
         require(not decode(c.call("-n",ns,"get","secrets,pvc,deployments,statefulsets,daemonsets","-o","json"))["items"],"Fresh demo required; refusing existing secrets/data/workloads")
     session=app.Session(c,work/"evidence",profile/"images.lock.json")
+    failure = None
+    stage = "configure"
     try:
         configure(kube,context)
+        stage = "prepare_observability"
         from validation import prepare as prepare_observability
         prepare_observability(app.command,c.prefix,namespace_exists=True)
+        stage = "apply_release"
         app.command([*c.prefix,"apply","--dry-run=server","-f","-"],data=rendered)
         app.command([*c.prefix,"apply","-f","-"],data=rendered)
         session.record("hosted_release_applied")
-        session.exercise()  # Existing SQL/HTTP, persistence, observability and genuine rollback checks.
+        stage = "acceptance"
+        session.exercise()
         (work/"evidence/release.json").write_bytes(canonical({"sha":os.environ["APPROVED_SHA"],"ci":os.environ["CI_RUN"],"images":refs,"manifest_sha256":digest(rendered)}))
-        (work/"evidence/result.json").write_bytes(canonical({"result":"PASS","scope":"real AKS deploy and acceptance"}))
+    except BaseException as error:
+        failure = error
+        raise
     finally:
-        session.close();close_instructions(j)
+        cleanup_errors = []
+        cleanup_status = {}
+        cleanup_failure = None
+        for operation, action in (("close_session", session.close), ("request_api_closure", lambda:close_instructions(j))):
+            try:
+                action()
+                cleanup_status[operation] = True
+            except BaseException as error:
+                cleanup_status[operation] = False
+                cleanup_failure = cleanup_failure or error
+                cleanup_errors.append({"stage":"cleanup","operation":operation,"category":type(error).__name__})
+        evidence = work/"evidence"
+        path = evidence/"result.json"
+        report = {}
+        try:
+            evidence.mkdir(exist_ok=True)
+            if path.exists(): report = decode(path.read_bytes())
+        except BaseException as error:
+            cleanup_failure = cleanup_failure or error
+            cleanup_errors.append({"stage":"cleanup","operation":"read_partial_result","category":type(error).__name__})
+        report.update(result="FAIL" if failure or cleanup_errors else "PASS",scope="real AKS deploy and acceptance")
+        if failure and "error" not in report:
+            report["error"] = {"stage":stage,"operation":stage,"category":type(failure).__name__}
+        report.setdefault("cleanup", {}).update(cleanup_status)
+        if cleanup_errors:
+            report["cleanup"].setdefault("errors", []).extend(cleanup_errors)
+            if "error" not in report: report["error"] = cleanup_errors[0]
+        try: path.write_bytes(canonical(report))
+        except BaseException:
+            if failure is None: raise
+        if failure is None and cleanup_failure is not None: raise cleanup_failure
+
 
 
 def finish():
